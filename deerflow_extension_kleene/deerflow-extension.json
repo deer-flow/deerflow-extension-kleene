@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "id": "kleene.verifier",
+  "category": "governance",
+  "icon": "shield-alert",
+  "locales": {
+    "zh-CN": {
+      "title": "Kleene 工具调用三态一致性验证",
+      "description": "通过只读扩展观察点记录工具原始结果、模型可见结果与物理模型请求摘要，离线输出严格的 PASS / FAIL / UNKNOWN 三态一致性结论。",
+      "usage": [
+        {
+          "title": "配置轨迹输出路径",
+          "description": "在 config.yaml 的 plugins 配置中设置 trace_path。指定目录时，每次有观测记录的执行会生成独立的 <uuid>.jsonl。指定 .jsonl 文件时，若该文件已存在，则在同一目录下生成带唯一后缀的新文件。省略此项时仅在内存中记录。"
+        },
+        {
+          "title": "识别中断占位消息",
+          "description": "allow_legacy_dangling_marker 默认为 false，仅凭 MIDDLEWARE_INJECTION 来源标记识别占位消息。设为 true 可兼容旧版英文错误前缀，但可能误判真实的工具错误。"
+        },
+        {
+          "title": "离线执行三态验证",
+          "description": "用 kleene verify <trace.jsonl> 逐个验证轨迹。已证实的违规返回 FAIL。上下文压缩或子代理只影响所属运行，在没有已证实违规时返回 UNKNOWN。覆盖完整且验证通过时返回 PASS。"
+        }
+      ]
+    },
+    "en-US": {
+      "title": "Kleene Three-Valued Runtime Verifier",
+      "description": "Records read-only digests across TOOL_RAW, TOOL_VISIBLE, and MODEL_PHYSICAL boundaries and produces strict PASS / FAIL / UNKNOWN consistency verdicts.",
+      "usage": [
+        {
+          "title": "Configure a trace path",
+          "description": "Set trace_path in the plugin configuration. A directory receives one <uuid>.jsonl per observed execution. A .jsonl path is used if available, with unique sibling files for subsequent runs. Omit it for in-memory collection."
+        },
+        {
+          "title": "Identify interrupted placeholders",
+          "description": "allow_legacy_dangling_marker defaults to false. Only MIDDLEWARE_INJECTION provenance identifies a placeholder by default. Opting into legacy English prefixes can misclassify real tool errors."
+        },
+        {
+          "title": "Verify traces offline",
+          "description": "Run kleene verify <trace.jsonl> on each file separately. Proven violations return FAIL. Compaction or subagent activity makes the affected run UNKNOWN unless a violation is proven. Complete, consistent evidence returns PASS."
+        }
+      ]
+    }
+  }
+}
