@@ -460,3 +460,86 @@ def test_direct_observers_command_selects_only_matching_tool_result() -> None:
         assert [r.visible_sha256 for r in collector.bundle.tool_visible] == [content_sha256("expected")]
 
     asyncio.run(exercise())
+
+
+def test_inflight_standalone_runs_survive_recent_eviction_above_cap() -> None:
+    async def exercise():
+        stack = _Stack()
+        collector = stack.collector
+        slow_entered = asyncio.Event()
+        release_slow = asyncio.Event()
+        slow_call = _call("slow")
+
+        class _Gate:
+            async def wait(self) -> None:
+                slow_entered.set()
+                await release_slow.wait()
+
+        async def run_slow():
+            res = await stack.tool({"run_id": "slow"}, slow_call, barrier=_Gate())
+            await stack.model({"run_id": "slow"}, [AIMessage(content="", tool_calls=[slow_call]), res])
+
+        slow_task = asyncio.create_task(run_slow())
+        await slow_entered.wait()
+
+        # Exceed MAX_RECENT_RUNS while the slow standalone tool call is in flight
+        # between TOOL_VISIBLE entry and TOOL_RAW resolution.
+        for index in range(collector.MAX_RECENT_RUNS + 4):
+            await stack.model({"run_id": f"burst-{index}"}, [HumanMessage(content="burst")])
+
+        release_slow.set()
+        await slow_task
+
+        report = collector.verify("slow")
+        assert report.verdict is Verdict.PASS
+        assert report.stats == {"tool_raw": 1, "tool_visible": 1, "model_physical": 1, "coverage_gaps": 0}
+        assert not collector._inflight
+        assert len(collector._recent) == collector.MAX_RECENT_RUNS
+
+    asyncio.run(exercise())
+
+
+def test_trace_io_error_does_not_abort_tool_call(tmp_path: Path) -> None:
+    async def exercise():
+        trace_dir = tmp_path / "traces"
+        stack = _Stack(trace_path=trace_dir)
+        # Path becomes an invalid regular file after collector initialization.
+        trace_dir.write_text("blocking file", encoding="utf-8")
+
+        context = await stack.start("io-err")
+        call = _call("payload")
+        expected = _result(call)
+        returned = await stack.tool(context, call, result=expected)
+        assert returned is expected
+        await stack.model(context, [AIMessage(content="", tool_calls=[call]), returned])
+        await stack.stop(context)
+
+        report = stack.collector.verify("io-err")
+        assert report.verdict is Verdict.UNKNOWN
+        assert [f.code for f in report.findings] == ["TRACE_IO_ERROR"]
+        assert report.stats["tool_raw"] == 1 and report.stats["tool_visible"] == 1
+
+    asyncio.run(exercise())
+
+
+def test_default_read_accessors_do_not_mutate_or_evict_recent_runs() -> None:
+    async def exercise():
+        stack = _Stack()
+        collector = stack.collector
+        with pytest.raises(KeyError):
+            _ = collector.bundle
+        with pytest.raises(KeyError):
+            collector.verify()
+
+        for index in range(collector.MAX_RECENT_RUNS):
+            await stack.model({"run_id": f"named-{index}"}, [HumanMessage(content="ok")])
+
+        # Reading missing default must not create an empty run or evict named-0.
+        with pytest.raises(KeyError):
+            _ = collector.bundle
+        with pytest.raises(KeyError):
+            collector.verify()
+        assert collector.verify("named-0").verdict is Verdict.PASS
+        assert len(collector._recent) == collector.MAX_RECENT_RUNS
+
+    asyncio.run(exercise())

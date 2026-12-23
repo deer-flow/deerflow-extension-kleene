@@ -44,3 +44,10 @@ def test_registration_and_defaults(tmp_path: Path, config: dict, legacy: bool) -
 def test_invalid_boolean_is_rejected() -> None:
     with pytest.raises(ValueError, match="boolean"):
         install(Mock(spec=ExtensionRegistry), {"enabled": "maybe"})
+
+
+def test_invalid_trace_path_regular_file_is_rejected_at_install(tmp_path: Path) -> None:
+    bad_file = tmp_path / "not_a_dir"
+    bad_file.write_text("occupied", encoding="utf-8")
+    with pytest.raises(ValueError, match="trace_path"):
+        install(Mock(spec=ExtensionRegistry), {"trace_path": str(bad_file)})

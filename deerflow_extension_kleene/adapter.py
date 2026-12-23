@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -54,6 +55,7 @@ from langgraph.config import get_config
 from langgraph.types import Command
 
 # Read defensively as a plain dict key so the extension never imports harness internals.
+logger = logging.getLogger(__name__)
 _DEERFLOW_TOOL_TRANSFORMS_KEY = "deerflow_tool_transforms"
 _DANGLING_PLACEHOLDER_PREFIXES = (
     "[Tool call was interrupted",
@@ -123,6 +125,14 @@ def _extract_tool_call_meta(request: ToolCallRequest) -> tuple[str, str, str]:
     return tc_id, name, canonical_json_sha256(args if isinstance(args, dict) else {})
 
 
+def _validate_trace_path(path: Path) -> None:
+    if path.suffix.lower() == ".jsonl":
+        if path.parent.exists() and not path.parent.is_dir():
+            raise ValueError(f"trace_path parent {path.parent!s} exists and is not a directory")
+    elif path.exists() and not path.is_dir():
+        raise ValueError(f"trace_path {path!s} exists and is not a directory or .jsonl file")
+
+
 def _reserve_trace(path: Path) -> JsonlTraceSink:
     # JsonlTraceSink always appends. Reserve the file exclusively, even
     # across processes/restarts, and never interpolate untrusted run IDs.
@@ -153,6 +163,7 @@ class _Run:
     bundle: EvidenceBundle = field(default_factory=lambda: EvidenceBundle(framework="deerflow"))
     stopped: bool = False
     _sink: JsonlTraceSink | None = None
+    _trace_failed: bool = False
     _lock: RLock = field(default_factory=RLock)
     _exec_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _logical_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
@@ -161,20 +172,36 @@ class _Run:
         default_factory=lambda: ContextVar("kleene_logical", default=None)
     )
 
-    def _trace(self) -> JsonlTraceSink | None:
+    def _emit(self, write: Callable[[JsonlTraceSink], None]) -> None:
         # Graph assembly may follow task start. Emit metadata with the first
-        # observation, never at install time or for an unused graph.
-        if self.trace_path is not None and self._sink is None:
-            self._sink = _reserve_trace(self.trace_path)
-            self._sink.write_meta(self.bundle.mounted_stages)
-        return self._sink
+        # observation, never at install time or for an unused graph. Contain I/O
+        # failures so read-only tracing never discards a tool or model result.
+        if self.trace_path is None or self._trace_failed:
+            return
+        try:
+            if self._sink is None:
+                self._sink = _reserve_trace(self.trace_path)
+                self._sink.write_meta(self.bundle.mounted_stages)
+            write(self._sink)
+        except OSError as exc:
+            self._trace_failed = True
+            self._sink = None
+            logger.warning("Kleene trace write failed for %s: %s", self.trace_path, exc)
+            if not any(g.code == "TRACE_IO_ERROR" for g in self.bundle.coverage_gaps):
+                self.bundle.coverage_gaps.append(
+                    CoverageGap(
+                        code="TRACE_IO_ERROR",
+                        message="Trace file I/O failed; observation continued in memory only.",
+                        details={"error": str(exc)},
+                    )
+                )
 
     def mount(self, stages: frozenset[str]) -> None:
         with self._lock:
             if not stages <= self.bundle.mounted_stages:
                 self.bundle.mounted_stages.update(stages)
                 if self._sink is not None:
-                    self._sink.write_meta(self.bundle.mounted_stages)
+                    self._emit(lambda sink: sink.write_meta(self.bundle.mounted_stages))
 
     def record_coverage_gap(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
         gap = CoverageGap(code=code, message=message, details=dict(details or {}))
@@ -183,8 +210,7 @@ class _Run:
             if code == "SUBAGENT_UNSUPPORTED" and any(g.code == code for g in self.bundle.coverage_gaps):
                 return
             self.bundle.coverage_gaps.append(gap)
-            if sink := self._trace():
-                sink.write_coverage_gap(gap)
+            self._emit(lambda sink: sink.write_coverage_gap(gap))
 
     @contextmanager
     def execution(self) -> Iterator[int]:
@@ -220,8 +246,7 @@ class _Run:
         )
         with self._lock:
             self.bundle.tool_raw.append(rec)
-            if sink := self._trace():
-                sink.write_tool_raw(rec)
+            self._emit(lambda sink: sink.write_tool_raw(rec))
 
     def record_tool_visible(self, seq: int, request: ToolCallRequest, result: ToolMessage | Command) -> None:
         tc_id, name, _ = _extract_tool_call_meta(request)
@@ -242,8 +267,7 @@ class _Run:
         )
         with self._lock:
             self.bundle.tool_visible.append(rec)
-            if sink := self._trace():
-                sink.write_tool_visible(rec)
+            self._emit(lambda sink: sink.write_tool_visible(rec))
 
     def record_model_physical(self, request: ModelRequest) -> None:
         logical = self._logical.get()
@@ -303,8 +327,7 @@ class _Run:
         )
         with self._lock:
             self.bundle.model_physical.append(rec)
-            if sink := self._trace():
-                sink.write_model_physical(rec)
+            self._emit(lambda sink: sink.write_model_physical(rec))
 
     def verify(self) -> VerificationReport:
         with self._lock:
@@ -351,12 +374,15 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
         self._default_id = run_id or uuid4().hex
         self.caller = caller
         self.trace_path = Path(trace_path) if trace_path else None
+        if self.trace_path is not None:
+            _validate_trace_path(self.trace_path)
         self.allow_legacy_dangling_marker = allow_legacy_dangling_marker
         self._stages: frozenset[str] = frozenset()
         self._lock = RLock()
         # Only the host store (or an explicit standalone scope) owns a live
         # run. A skipped stop notification cannot leak an entire conversation.
         self._live: WeakValueDictionary[tuple[str, str], _Run] = WeakValueDictionary()
+        self._inflight: dict[_Run, int] = {}
         self._recent: OrderedDict[tuple[str, str], _Run] = OrderedDict()
         self._current: ContextVar[ReferenceType[_Run] | None] = ContextVar("kleene_run", default=None)
 
@@ -383,19 +409,23 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
     def _lookup(self, run_id: str, thread_id: str = "", *, task_id: str = "") -> _Run | None:
         if run_id and thread_id:
             key = (thread_id, run_id)
-            return self._live.get(key) or self._recent.get(key)
+            if live := self._live.get(key):
+                return live
+            for run in self._inflight:
+                if (run.thread_id, run.run_id) == key:
+                    return run
+            return self._recent.get(key)
         # Never attribute partial IDs to whichever execution ran last.
+        unique_all = list(dict.fromkeys([*self._live.values(), *self._inflight, *self._recent.values()]))
         if run_id:
-            matches = [run for runs in (self._live, self._recent) for (_, rid), run in runs.items() if rid == run_id]
+            matches = [run for run in unique_all if run.run_id == run_id]
         elif task_id:
             matches = [
-                run
-                for runs in (self._live, self._recent)
-                for run in runs.values()
-                if run.task_id == task_id and (not thread_id or run.thread_id == thread_id)
+                run for run in unique_all if run.task_id == task_id and (not thread_id or run.thread_id == thread_id)
             ]
         elif thread_id:
-            matches = [run for (tid, _), run in self._live.items() if tid == thread_id]
+            unique_active = list(dict.fromkeys([*self._live.values(), *self._inflight]))
+            matches = [run for run in unique_active if run.thread_id == thread_id]
         else:
             return None
         return matches[0] if len(matches) == 1 else None
@@ -468,11 +498,21 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
     @contextmanager
     def bind(self, run: _Run) -> Iterator[_Run]:
         """Keep a parent identity available to nested calls and subagent builds."""
+        with self._lock:
+            self._inflight[run] = self._inflight.get(run, 0) + 1
         token = self._current.set(ref(run))
         try:
             yield run
         finally:
             self._current.reset(token)
+            with self._lock:
+                remaining = self._inflight.get(run, 0) - 1
+                if remaining > 0:
+                    self._inflight[run] = remaining
+                else:
+                    self._inflight.pop(run, None)
+                    if (run.thread_id, run.run_id) not in self._live and not run.stopped:
+                        self._remember(run)
 
     @contextmanager
     def run_scope(self, run_id: str, *, thread_id: str = "") -> Iterator[EvidenceBundle]:
@@ -494,11 +534,16 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
         run = self._stored_run(store) if store is not None else None
         if run is None:
             run_id, thread_id, task_id = _request_identity(request)
-            if not (run_id or thread_id or task_id):
-                if store is not None:
-                    task_id = store.scope_id
-                else:
-                    run = self._bound()
+            if not (run_id or thread_id or task_id) and store is not None:
+                task_id = store.scope_id
+            else:
+                bound = self._bound()
+                if bound is not None and (
+                    (not run_id or bound.run_id == run_id)
+                    and (not thread_id or bound.thread_id == thread_id)
+                    and (not task_id or bound.task_id == task_id)
+                ):
+                    run = bound
             if run is None:
                 run = self._resolve(run_id, thread_id, task_id=task_id)
         run.mount(stages if stages is not None else self._stages)
@@ -534,7 +579,13 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
 
     def _select(self, run_id: str | None, thread_id: str) -> _Run:
         if run_id is None:
-            return self._bound() or self._resolve(self._default_id)
+            if bound := self._bound():
+                return bound
+            with self._lock:
+                run = self._lookup(self._default_id, "")
+                if run is None:
+                    raise KeyError(("", self._default_id))
+                return run
         with self._lock:
             run = self._lookup(run_id, thread_id)
             if run is None:
