@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextvars import Context
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,13 +28,23 @@ from deerflow.config.tool_output_config import ToolOutputConfig
 from deerflow.extensions.documentation import validate_documentation
 from deerflow.extensions.registry import ExtensionRegistry
 from deerflow.extensions.stack import compose_with_extensions, middleware_implements
-from deerflow_extension_api import AgentBuildContext, AgentScope, CompactionEvent, ExtensionData
+from deerflow_extension_api import (
+    EXTENSION_TASK_STORE_KEY,
+    AgentBuildContext,
+    AgentScope,
+    CompactionEvent,
+    ExtensionData,
+    TaskInfo,
+    TaskOutcome,
+)
 from kleene import Verdict
 from kleene.cli import main as cli_main
-from langchain.agents import AgentState
+from langchain.agents import AgentState, create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse, ToolCallRequest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from deerflow_extension_kleene import (
@@ -94,6 +105,12 @@ class _StubRetryMiddleware(LLMErrorHandlingMiddleware):
             req = self._mutate(request, attempt) if self._mutate else request
             res = handler(req)
         return res  # type: ignore[return-value]
+
+    @override
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]
+    ) -> ModelCallResult:
+        return await handler(request)
 
 
 class _LegacyFifoDanglingMiddleware(DanglingToolCallMiddleware):
@@ -237,7 +254,61 @@ def test_entrypoint_and_documentation_schema(tmp_path: Path) -> None:
         install(registry, {"enabled": True, "trace_path": str(tmp_path / "ext.jsonl")})
     loaded = registry.build()
     assert loaded.has_middleware_contributors is True
+    assert loaded.has_task_lifecycle and loaded.needs_task_store
     assert len(loaded.context_compaction_observers) == 1
+
+
+def test_installed_observers_in_async_host_stack() -> None:
+    class OfflineModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    def read_file(path: str) -> str:
+        """Read a test file."""
+        return FAKE_FS[path]
+
+    async def exercise() -> None:
+        registry = ExtensionRegistry()
+        with registry.attributed_to("deerflow-extension-kleene"):
+            install(registry, {})
+        loaded = registry.build()
+        collector = loaded.task_lifecycle[0][1]
+        info = TaskInfo("graph", "graph", "thread", "lead")
+        store = ExtensionData(info.task_id)
+        store.set(info)
+        await collector.on_task_start(loaded.app_store, store, info)
+        stack = compose_with_extensions(
+            [
+                DanglingToolCallMiddleware(),
+                _StubRetryMiddleware(),
+                ToolOutputBudgetMiddleware(config=ToolOutputConfig(enabled=True)),
+                TerminalResponseMiddleware(),
+                ClarificationMiddleware(),
+            ],
+            AgentScope.LEAD,
+            AgentBuildContext(scope=AgentScope.LEAD),
+            loaded,
+        )
+        call = {"id": "call", "name": "read_file", "args": {"path": "/a.txt"}}
+        model = OfflineModel(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")])
+        graph = create_agent(model, tools=[read_file], middleware=stack, context_schema=dict)
+        context = {EXTENSION_TASK_STORE_KEY: store, "thread_id": info.thread_id, "run_id": info.run_id}
+        # Match the worker's parent Runtime injection. Drop inherited
+        # ContextVars to prove both graph nodes recover the task store.
+        result = await asyncio.create_task(
+            graph.ainvoke(
+                {"messages": [HumanMessage(content="read")]},
+                config={"configurable": {"__pregel_runtime": Runtime(context=context)}},
+            ),
+            context=Context(),
+        )
+        assert result["messages"][-1].content == "done"
+        await collector.on_task_stop(loaded.app_store, store, info, TaskOutcome.COMPLETED)
+        report = collector.verify("graph")
+        assert report.verdict is Verdict.PASS
+        assert report.stats == {"tool_raw": 1, "tool_visible": 1, "model_physical": 2, "coverage_gaps": 0}
+
+    asyncio.run(exercise())
 
 
 def test_parallel_pass_and_swapped_args_fail(tmp_path: Path) -> None:
@@ -275,7 +346,9 @@ def test_reverted_9261_fails_and_current_main_passes() -> None:
     turn1 = {"id": "call_0", "name": "read_file", "args": {"path": "/a.txt"}}
     turn2 = {"id": "call_0", "name": "read_file", "args": {"path": "/b.txt"}}
 
-    c_bug = DeerFlowKleeneCollector(run_id="df-9261-bug")
+    # At 18113de7 the FIFO reproduction and the host's corrected pairing
+    # both synthesize unstamped ToolMessages. Compare them in legacy mode.
+    c_bug = DeerFlowKleeneCollector(run_id="df-9261-bug", allow_legacy_dangling_marker=True)
     s_bug = _compose(c_bug, dangling=_LegacyFifoDanglingMiddleware())
     tm2 = _run_tool(s_bug, _ToolReq(turn2, {}))
     msgs = [
@@ -290,7 +363,7 @@ def test_reverted_9261_fails_and_current_main_passes() -> None:
     assert rep_bug.verdict is Verdict.FAIL
     assert {f.code for f in rep_bug.findings} == {"ARGS_RESULT_MISMATCH", "EXECUTED_CALL_REPLACED_WITH_PLACEHOLDER"}
 
-    c_fix = DeerFlowKleeneCollector(run_id="df-9261-fix")
+    c_fix = DeerFlowKleeneCollector(run_id="df-9261-fix", allow_legacy_dangling_marker=True)
     s_fix = _compose(c_fix)
     tm2_fix = _run_tool(s_fix, _ToolReq(turn2, {}))
     msgs_fix = [

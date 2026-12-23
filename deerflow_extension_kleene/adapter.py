@@ -1,27 +1,21 @@
 # Copyright (c) 2026 LingYi-Liang
 # SPDX-License-Identifier: MIT
 
-"""DeerFlow adapter for Kleene using ONLY the public ``deerflow_extension_api`` contract.
-
-Guarantees:
-1. ZERO imports from private ``deerflow.*`` modules.
-2. ZERO mutations to ``ToolCallRequest``, ``ToolMessage``, or ``ModelRequest``.
-3. Correlates ``TOOL_VISIBLE`` <-> ``TOOL_RAW`` and ``MODEL_LOGICAL`` <-> ``MODEL_PHYSICAL``
-   via ``contextvars.ContextVar`` (safe under concurrent tool calls and retries).
-4. Enforces three-valued safety: until compaction-aware verification and subagent
-   isolation are implemented, observing context compaction or ``AgentScope.SUBAGENT``
-   records an explicit ``CoverageGap`` so incomplete runs return ``UNKNOWN`` rather
-   than a misleading ``PASS``.
-"""
+"""Read-only Kleene observers scoped to individual DeerFlow lead executions."""
 
 from __future__ import annotations
 
 import itertools
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import RLock
 from typing import Any, override
+from uuid import uuid4
+from weakref import ReferenceType, WeakValueDictionary, ref
 
 from deerflow_extension_api import (
     AgentBuildContext,
@@ -31,7 +25,11 @@ from deerflow_extension_api import (
     ExtensionData,
     MiddlewarePlacement,
     Placement,
+    TaskInfo,
+    TaskLifecycleContributor,
+    TaskOutcome,
     read_provenance,
+    task_store_from_runtime,
 )
 from kleene import (
     CoverageGap,
@@ -52,6 +50,7 @@ from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse, ToolCallRequest
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.config import get_config
 from langgraph.types import Command
 
 # Read defensively as a plain dict key so the extension never imports harness internals.
@@ -62,8 +61,17 @@ _DANGLING_PLACEHOLDER_PREFIXES = (
     "[write_file failed before execution",
 )
 
-_ACTIVE_EXEC_SEQ: ContextVar[int | None] = ContextVar("kleene_df_exec_seq", default=None)
-_ACTIVE_LOGICAL_CALL: ContextVar[tuple[int, list[int]] | None] = ContextVar("kleene_df_logical_call", default=None)
+
+def _is_placeholder(msg: ToolMessage, allow_legacy: bool) -> bool:
+    provenance = read_provenance(msg)
+    if provenance is not None:
+        return provenance.content_kind == ContentKind.MIDDLEWARE_INJECTION
+    return (
+        allow_legacy
+        and msg.status == "error"
+        and isinstance(msg.content, str)
+        and msg.content.startswith(_DANGLING_PLACEHOLDER_PREFIXES)
+    )
 
 
 def _extract_transforms(msg: Any) -> tuple[tuple[TransformDecl, ...], str | None]:
@@ -92,14 +100,16 @@ def _extract_transforms(msg: Any) -> tuple[tuple[TransformDecl, ...], str | None
     return tuple(decls), first_source
 
 
-def _extract_tool_messages(result: ToolMessage | Command) -> list[ToolMessage]:
+def _tool_result(result: ToolMessage | Command, call_id: str) -> ToolMessage | None:
+    # Kleene pairs exactly one raw/visible record per exec_seq. A Command
+    # can also carry history or messages produced by other calls.
     if isinstance(result, ToolMessage):
-        return [result]
-    if isinstance(result, Command) and isinstance(result.update, dict):
-        msgs = result.update.get("messages")
-        if isinstance(msgs, list):
-            return [m for m in msgs if isinstance(m, ToolMessage)]
-    return []
+        return result
+    if isinstance(result, Command):
+        messages = result.update.get("messages") if isinstance(result.update, dict) else result.update
+        if isinstance(messages, list):
+            return next((m for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == call_id), None)
+    return None
 
 
 def _extract_tool_call_meta(request: ToolCallRequest) -> tuple[str, str, str]:
@@ -113,78 +123,111 @@ def _extract_tool_call_meta(request: ToolCallRequest) -> tuple[str, str, str]:
     return tc_id, name, canonical_json_sha256(args if isinstance(args, dict) else {})
 
 
-@dataclass
-class DeerFlowKleeneCollector:
-    """Read-only evidence collector driven by DeerFlow public extension hooks."""
+def _reserve_trace(path: Path) -> JsonlTraceSink:
+    # JsonlTraceSink always appends. Reserve the file exclusively, even
+    # across processes/restarts, and never interpolate untrusted run IDs.
+    if path.suffix.lower() == ".jsonl" and not path.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            path = path.with_name(f"{path.stem}-{uuid4().hex}.jsonl")
+            path.touch(exist_ok=False)
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+        path = path / f"{uuid4().hex}.jsonl"
+        path.touch(exist_ok=False)
+    return JsonlTraceSink(path, framework="deerflow")
 
-    run_id: str = "deerflow-run"
-    caller: str = "lead"
-    trace_path: str | Path | None = None
-    allow_legacy_dangling_marker: bool = True
+
+@dataclass(eq=False)
+class _Run:
+    """One verification unit. Kleene 0.1 keys by sequence, not by run ID."""
+
+    run_id: str
+    thread_id: str
+    task_id: str
+    caller: str
+    trace_path: Path | None
+    allow_legacy_dangling_marker: bool
     bundle: EvidenceBundle = field(default_factory=lambda: EvidenceBundle(framework="deerflow"))
-    _sink: JsonlTraceSink | None = field(default=None, init=False, repr=False)
-    _meta_flushed: bool = field(default=False, init=False, repr=False)
-    _exec_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1), init=False, repr=False)
-    _logical_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1), init=False, repr=False)
+    stopped: bool = False
+    _sink: JsonlTraceSink | None = None
+    _lock: RLock = field(default_factory=RLock)
+    _exec_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
+    _logical_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
+    _exec_seq: ContextVar[int | None] = field(default_factory=lambda: ContextVar("kleene_exec", default=None))
+    _logical: ContextVar[tuple[int, itertools.count[int]] | None] = field(
+        default_factory=lambda: ContextVar("kleene_logical", default=None)
+    )
 
-    def __post_init__(self) -> None:
-        if self.trace_path is not None:
-            self._sink = JsonlTraceSink(self.trace_path, framework="deerflow")
-
-    def mark_mounted_stages(self, stages: set[str]) -> None:
-        self.bundle.mounted_stages.update(stages)
-        if self._sink is not None and not self._meta_flushed:
+    def _trace(self) -> JsonlTraceSink | None:
+        # Graph assembly may follow task start. Emit metadata with the first
+        # observation, never at install time or for an unused graph.
+        if self.trace_path is not None and self._sink is None:
+            self._sink = _reserve_trace(self.trace_path)
             self._sink.write_meta(self.bundle.mounted_stages)
-            self._meta_flushed = True
+        return self._sink
+
+    def mount(self, stages: frozenset[str]) -> None:
+        with self._lock:
+            if not stages <= self.bundle.mounted_stages:
+                self.bundle.mounted_stages.update(stages)
+                if self._sink is not None:
+                    self._sink.write_meta(self.bundle.mounted_stages)
 
     def record_coverage_gap(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
         gap = CoverageGap(code=code, message=message, details=dict(details or {}))
-        self.bundle.coverage_gaps.append(gap)
-        if self._sink is not None:
-            self._sink.write_coverage_gap(gap)
+        with self._lock:
+            # Lifecycle and assembly can both observe the same delegation.
+            if code == "SUBAGENT_UNSUPPORTED" and any(g.code == code for g in self.bundle.coverage_gaps):
+                return
+            self.bundle.coverage_gaps.append(gap)
+            if sink := self._trace():
+                sink.write_coverage_gap(gap)
 
-    def next_exec_seq(self) -> int:
-        return next(self._exec_counter)
+    @contextmanager
+    def execution(self) -> Iterator[int]:
+        seq = next(self._exec_counter)
+        token = self._exec_seq.set(seq)
+        try:
+            yield seq
+        finally:
+            self._exec_seq.reset(token)
 
-    def next_logical_call(self) -> int:
-        return next(self._logical_counter)
+    @contextmanager
+    def logical_call(self) -> Iterator[None]:
+        token = self._logical.set((next(self._logical_counter), itertools.count(1)))
+        try:
+            yield
+        finally:
+            self._logical.reset(token)
 
-    def is_synthetic_dangling_placeholder(self, msg: ToolMessage) -> bool:
-        prov = read_provenance(msg)
-        if prov is not None and prov.content_kind == ContentKind.MIDDLEWARE_INJECTION:
-            return True
-        if self.allow_legacy_dangling_marker:
-            if getattr(msg, "status", None) == "error" and isinstance(msg.content, str):
-                if any(msg.content.startswith(prefix) for prefix in _DANGLING_PLACEHOLDER_PREFIXES):
-                    return True
-        return False
-
-    def record_tool_raw(self, seq: int, request: ToolCallRequest, result: ToolMessage | Command) -> None:
+    def record_tool_raw(self, request: ToolCallRequest, result: ToolMessage | Command) -> None:
         tc_id, name, args_hash = _extract_tool_call_meta(request)
-        tool_msgs = _extract_tool_messages(result)
-        if not tool_msgs:
+        msg = _tool_result(result, tc_id)
+        if msg is None:
             return
-        msg = tool_msgs[0]
         rec = ToolRawRecord(
             run_id=self.run_id,
             caller=self.caller,
-            exec_seq=seq,
+            exec_seq=self._exec_seq.get() or next(self._exec_counter),
             tool_call_id=str(msg.tool_call_id or tc_id),
             tool_name=str(msg.name or name),
             args_sha256=args_hash,
             raw_sha256=content_sha256(msg.content),
             status=str(getattr(msg, "status", None) or "success"),
         )
-        self.bundle.tool_raw.append(rec)
-        if self._sink is not None:
-            self._sink.write_tool_raw(rec)
+        with self._lock:
+            self.bundle.tool_raw.append(rec)
+            if sink := self._trace():
+                sink.write_tool_raw(rec)
 
     def record_tool_visible(self, seq: int, request: ToolCallRequest, result: ToolMessage | Command) -> None:
         tc_id, name, _ = _extract_tool_call_meta(request)
-        tool_msgs = _extract_tool_messages(result)
-        if not tool_msgs:
+        msg = _tool_result(result, tc_id)
+        if msg is None:
             return
-        msg = tool_msgs[0]
         transforms, src_sha = _extract_transforms(msg)
         rec = ToolVisibleRecord(
             run_id=self.run_id,
@@ -197,11 +240,14 @@ class DeerFlowKleeneCollector:
             transforms=transforms,
             status=str(getattr(msg, "status", None) or "success"),
         )
-        self.bundle.tool_visible.append(rec)
-        if self._sink is not None:
-            self._sink.write_tool_visible(rec)
+        with self._lock:
+            self.bundle.tool_visible.append(rec)
+            if sink := self._trace():
+                sink.write_tool_visible(rec)
 
-    def record_model_physical(self, logical_call: int, attempt: int, request: ModelRequest) -> None:
+    def record_model_physical(self, request: ModelRequest) -> None:
+        logical = self._logical.get()
+        logical_call, attempt = (logical[0], next(logical[1])) if logical else (next(self._logical_counter), 1)
         observed: list[ObservedMessage] = []
         for idx, msg in enumerate(getattr(request, "messages", None) or ()):
             role = str(getattr(msg, "type", "unknown"))
@@ -237,7 +283,7 @@ class DeerFlowKleeneCollector:
                         tool_name=str(msg.name or ""),
                         source_sha256=src_sha,
                         transforms=transforms,
-                        is_interrupted_placeholder=self.is_synthetic_dangling_placeholder(msg),
+                        is_interrupted_placeholder=_is_placeholder(msg, self.allow_legacy_dangling_marker),
                     )
                 )
             else:
@@ -255,18 +301,273 @@ class DeerFlowKleeneCollector:
             attempt=attempt,
             messages=tuple(observed),
         )
-        self.bundle.model_physical.append(rec)
-        if self._sink is not None:
-            self._sink.write_model_physical(rec)
+        with self._lock:
+            self.bundle.model_physical.append(rec)
+            if sink := self._trace():
+                sink.write_model_physical(rec)
 
     def verify(self) -> VerificationReport:
-        return KleeneVerifier().verify(self.bundle)
+        with self._lock:
+            return KleeneVerifier().verify(self.bundle)
 
 
-class ToolVisibleObserverMiddleware(AgentMiddleware[AgentState]):
-    def __init__(self, collector: DeerFlowKleeneCollector) -> None:
+def _request_identity(request: ToolCallRequest | ModelRequest) -> tuple[str, str, str]:
+    """Recover standalone IDs without using LangGraph's per-node task ID."""
+    runtime = getattr(request, "runtime", None)
+    context = getattr(runtime, "context", None)
+    config = getattr(runtime, "config", None) or getattr(request, "config", None)
+    if not isinstance(config, Mapping):
+        try:
+            config = get_config()
+        except RuntimeError:  # Direct middleware invocation outside a graph.
+            config = {}
+    execution = getattr(runtime, "execution_info", None)
+    sources = (context, config.get("context"), config.get("configurable"), config)
+
+    def get_id(key: str) -> str:
+        for source in sources:
+            if isinstance(source, Mapping) and source.get(key):
+                return str(source[key])
+        if key != "task_id" and getattr(execution, key, None):
+            return str(getattr(execution, key))
+        return ""
+
+    return get_id("run_id"), get_id("thread_id"), get_id("task_id")
+
+
+class DeerFlowKleeneCollector(TaskLifecycleContributor):
+    """Route observations to host-owned task stores or bounded standalone runs."""
+
+    MAX_RECENT_RUNS = 16
+
+    def __init__(
+        self,
+        run_id: str | None = None,
+        caller: str = "lead",
+        trace_path: str | Path | None = None,
+        allow_legacy_dangling_marker: bool = False,
+    ) -> None:
+        self.run_id = run_id
+        self._default_id = run_id or uuid4().hex
+        self.caller = caller
+        self.trace_path = Path(trace_path) if trace_path else None
+        self.allow_legacy_dangling_marker = allow_legacy_dangling_marker
+        self._stages: frozenset[str] = frozenset()
+        self._lock = RLock()
+        # Only the host store (or an explicit standalone scope) owns a live
+        # run. A skipped stop notification cannot leak an entire conversation.
+        self._live: WeakValueDictionary[tuple[str, str], _Run] = WeakValueDictionary()
+        self._recent: OrderedDict[tuple[str, str], _Run] = OrderedDict()
+        self._current: ContextVar[ReferenceType[_Run] | None] = ContextVar("kleene_run", default=None)
+
+    def mark_mounted_stages(self, stages: set[str]) -> None:
+        """Declare observers constructed directly, outside a contributed stack."""
+        with self._lock:
+            self._stages = self._stages.union(stages)
+
+    def is_synthetic_dangling_placeholder(self, msg: ToolMessage) -> bool:
+        return _is_placeholder(msg, self.allow_legacy_dangling_marker)
+
+    def _new(self, run_id: str, thread_id: str, task_id: str = "") -> _Run:
+        return _Run(
+            run_id, thread_id, task_id or run_id, self.caller, self.trace_path, self.allow_legacy_dangling_marker
+        )
+
+    def _remember(self, run: _Run) -> None:
+        key = (run.thread_id, run.run_id)
+        self._recent[key] = run
+        self._recent.move_to_end(key)
+        if len(self._recent) > self.MAX_RECENT_RUNS:
+            self._recent.popitem(last=False)
+
+    def _lookup(self, run_id: str, thread_id: str = "", *, task_id: str = "") -> _Run | None:
+        if run_id and thread_id:
+            key = (thread_id, run_id)
+            return self._live.get(key) or self._recent.get(key)
+        # Never attribute partial IDs to whichever execution ran last.
+        if run_id:
+            matches = [run for runs in (self._live, self._recent) for (_, rid), run in runs.items() if rid == run_id]
+        elif task_id:
+            matches = [
+                run
+                for runs in (self._live, self._recent)
+                for run in runs.values()
+                if run.task_id == task_id and (not thread_id or run.thread_id == thread_id)
+            ]
+        elif thread_id:
+            matches = [run for (tid, _), run in self._live.items() if tid == thread_id]
+        else:
+            return None
+        return matches[0] if len(matches) == 1 else None
+
+    def _resolve(self, run_id: str, thread_id: str = "", *, task_id: str = "") -> _Run:
+        with self._lock:
+            run = self._lookup(run_id, thread_id, task_id=task_id)
+            if run is None and not run_id:
+                run_id = task_id or thread_id or self._default_id
+                run = self._lookup(run_id, thread_id)
+            if run is None:
+                run = self._new(run_id, thread_id, task_id)
+            if (run.thread_id, run.run_id) not in self._live:
+                self._remember(run)
+            return run
+
+    def _from_info(self, info: TaskInfo) -> _Run:
+        if info.kind == "lead":
+            return self._start(info.run_id or info.task_id, info.thread_id, info.task_id)
+        if info.parent_task_id:
+            with self._lock:
+                if parent := self._lookup("", info.thread_id, task_id=info.parent_task_id):
+                    return parent
+        return self._resolve(info.run_id or info.parent_task_id or info.task_id, info.thread_id, task_id=info.task_id)
+
+    def _stored_run(self, store: ExtensionData) -> _Run | None:
+        if run := store.get(_Run):
+            return run
+        # The host seeds TaskInfo even if the start notification times out.
+        # A new store is a new execution even when a continuation reuses IDs.
+        if info := store.get(TaskInfo):
+            return store.get_or_init(_Run, lambda: self._from_info(info))
+        return None
+
+    def _start(self, run_id: str, thread_id: str, task_id: str) -> _Run:
+        with self._lock:
+            key = (thread_id, run_id)
+            self._recent.pop(key, None)
+            run = self._new(run_id, thread_id, task_id)
+            self._live[key] = run
+            return run
+
+    def _stop(self, run: _Run) -> None:
+        with self._lock:
+            run.stopped = True
+            key = (run.thread_id, run.run_id)
+            if self._live.get(key) is run:
+                del self._live[key]
+                self._remember(run)
+
+    @override
+    async def on_task_start(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo) -> None:
+        run = task_store.get_or_init(_Run, lambda: self._from_info(info))
+        if info.kind == "subagent":
+            self._mark_subagent(run, info.agent_name)
+        self._current.set(ref(run))
+
+    @override
+    async def on_task_stop(
+        self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo, outcome: TaskOutcome
+    ) -> None:
+        # Stop may run in another asyncio task. Keep the store binding for
+        # fire-and-forget compaction callbacks, even across a same-ID restart.
+        run = task_store.get(_Run)
+        if run is not None and info.kind == "lead":
+            if self._bound() is run:
+                self._current.set(None)
+            self._stop(run)
+
+    @contextmanager
+    def bind(self, run: _Run) -> Iterator[_Run]:
+        """Keep a parent identity available to nested calls and subagent builds."""
+        token = self._current.set(ref(run))
+        try:
+            yield run
+        finally:
+            self._current.reset(token)
+
+    @contextmanager
+    def run_scope(self, run_id: str, *, thread_id: str = "") -> Iterator[EvidenceBundle]:
+        """Bind identity-free standalone requests, including child asyncio tasks."""
+        run = self._start(run_id, thread_id, run_id)
+        try:
+            with self.bind(run):
+                yield run.bundle
+        finally:
+            self._stop(run)
+
+    def _bound(self) -> _Run | None:
+        binding = self._current.get()
+        current = binding() if binding else None
+        return current if current is not None and not current.stopped else None
+
+    def for_request(self, request: ToolCallRequest | ModelRequest, stages: frozenset[str] | None) -> _Run:
+        store = task_store_from_runtime(getattr(request, "runtime", None))
+        run = self._stored_run(store) if store is not None else None
+        if run is None:
+            run_id, thread_id, task_id = _request_identity(request)
+            if not (run_id or thread_id or task_id):
+                if store is not None:
+                    task_id = store.scope_id
+                else:
+                    run = self._bound()
+            if run is None:
+                run = self._resolve(run_id, thread_id, task_id=task_id)
+        run.mount(stages if stages is not None else self._stages)
+        return run
+
+    def for_compaction(self, store: ExtensionData, event: CompactionEvent) -> _Run | None:
+        if run := self._stored_run(store):
+            return run
+        if event.run_id or event.task_id or event.thread_id:
+            return self._resolve(event.run_id or "", event.thread_id or "", task_id=event.task_id or "")
+        # Manual /compact has no execution identity. Never charge it to
+        # whichever task happens to be running on the notification loop.
+        if store.scope_id == "detached":
+            return None
+        return self._resolve("", task_id=store.scope_id)
+
+    @staticmethod
+    def _mark_subagent(run: _Run, agent_name: str | None) -> None:
+        run.record_coverage_gap(
+            "SUBAGENT_UNSUPPORTED",
+            "Subagent execution is outside lead-agent verification coverage.",
+            details={"run_id": run.run_id, "agent_name": agent_name},
+        )
+
+    def observe_subagent_build(self, agent_name: str | None) -> None:
+        # AgentBuildContext carries no task IDs. The lifecycle hook covers
+        # cross-loop builds. Never infer a parent from the last global run.
+        run = self._bound()
+        if run is None and self.run_id:
+            run = self._resolve(self.run_id)
+        if run is not None:
+            self._mark_subagent(run, agent_name)
+
+    def _select(self, run_id: str | None, thread_id: str) -> _Run:
+        if run_id is None:
+            return self._bound() or self._resolve(self._default_id)
+        with self._lock:
+            run = self._lookup(run_id, thread_id)
+            if run is None:
+                raise KeyError((thread_id, run_id))
+            return run
+
+    @property
+    def bundle(self) -> EvidenceBundle:
+        return self._select(None, "").bundle
+
+    def bundle_for(self, run_id: str, *, thread_id: str = "") -> EvidenceBundle:
+        return self._select(run_id, thread_id).bundle
+
+    def verify(self, run_id: str | None = None, *, thread_id: str = "") -> VerificationReport:
+        return self._select(run_id, thread_id).verify()
+
+
+class _Observer(AgentMiddleware[AgentState]):
+    placement: Placement
+
+    def __init__(self, collector: DeerFlowKleeneCollector, stages: frozenset[str] | None = None) -> None:
         super().__init__()
         self._collector = collector
+        self._stages = stages
+        if stages is None:
+            collector.mark_mounted_stages({self.placement.value})
+
+    def _run(self, request: ToolCallRequest | ModelRequest) -> _Run:
+        return self._collector.for_request(request, self._stages)
+
+
+class ToolVisibleObserverMiddleware(_Observer):
+    placement = Placement.TOOL_VISIBLE
 
     @override
     def wrap_tool_call(
@@ -274,14 +575,10 @@ class ToolVisibleObserverMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        seq = self._collector.next_exec_seq()
-        token = _ACTIVE_EXEC_SEQ.set(seq)
-        try:
+        with self._collector.bind(self._run(request)) as run, run.execution() as seq:
             result = handler(request)
-            self._collector.record_tool_visible(seq, request, result)
+            run.record_tool_visible(seq, request, result)
             return result
-        finally:
-            _ACTIVE_EXEC_SEQ.reset(token)
 
     @override
     async def awrap_tool_call(
@@ -289,20 +586,14 @@ class ToolVisibleObserverMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        seq = self._collector.next_exec_seq()
-        token = _ACTIVE_EXEC_SEQ.set(seq)
-        try:
+        with self._collector.bind(self._run(request)) as run, run.execution() as seq:
             result = await handler(request)
-            self._collector.record_tool_visible(seq, request, result)
+            run.record_tool_visible(seq, request, result)
             return result
-        finally:
-            _ACTIVE_EXEC_SEQ.reset(token)
 
 
-class ToolRawObserverMiddleware(AgentMiddleware[AgentState]):
-    def __init__(self, collector: DeerFlowKleeneCollector) -> None:
-        super().__init__()
-        self._collector = collector
+class ToolRawObserverMiddleware(_Observer):
+    placement = Placement.TOOL_RAW
 
     @override
     def wrap_tool_call(
@@ -310,11 +601,9 @@ class ToolRawObserverMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        seq = _ACTIVE_EXEC_SEQ.get()
-        if seq is None:
-            seq = self._collector.next_exec_seq()
+        run = self._run(request)
         result = handler(request)
-        self._collector.record_tool_raw(seq, request, result)
+        run.record_tool_raw(request, result)
         return result
 
     @override
@@ -323,18 +612,14 @@ class ToolRawObserverMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        seq = _ACTIVE_EXEC_SEQ.get()
-        if seq is None:
-            seq = self._collector.next_exec_seq()
+        run = self._run(request)
         result = await handler(request)
-        self._collector.record_tool_raw(seq, request, result)
+        run.record_tool_raw(request, result)
         return result
 
 
-class ModelLogicalObserverMiddleware(AgentMiddleware[AgentState]):
-    def __init__(self, collector: DeerFlowKleeneCollector) -> None:
-        super().__init__()
-        self._collector = collector
+class ModelLogicalObserverMiddleware(_Observer):
+    placement = Placement.MODEL_LOGICAL
 
     @override
     def wrap_model_call(
@@ -342,12 +627,8 @@ class ModelLogicalObserverMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        logical_call = self._collector.next_logical_call()
-        token = _ACTIVE_LOGICAL_CALL.set((logical_call, [0]))
-        try:
+        with self._collector.bind(self._run(request)) as run, run.logical_call():
             return handler(request)
-        finally:
-            _ACTIVE_LOGICAL_CALL.reset(token)
 
     @override
     async def awrap_model_call(
@@ -355,18 +636,12 @@ class ModelLogicalObserverMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        logical_call = self._collector.next_logical_call()
-        token = _ACTIVE_LOGICAL_CALL.set((logical_call, [0]))
-        try:
+        with self._collector.bind(self._run(request)) as run, run.logical_call():
             return await handler(request)
-        finally:
-            _ACTIVE_LOGICAL_CALL.reset(token)
 
 
-class ModelPhysicalObserverMiddleware(AgentMiddleware[AgentState]):
-    def __init__(self, collector: DeerFlowKleeneCollector) -> None:
-        super().__init__()
-        self._collector = collector
+class ModelPhysicalObserverMiddleware(_Observer):
+    placement = Placement.MODEL_PHYSICAL
 
     @override
     def wrap_model_call(
@@ -374,15 +649,7 @@ class ModelPhysicalObserverMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        ctx = _ACTIVE_LOGICAL_CALL.get()
-        if ctx is None:
-            logical_call = self._collector.next_logical_call()
-            attempt = 1
-        else:
-            logical_call, counter = ctx
-            counter[0] += 1
-            attempt = counter[0]
-        self._collector.record_model_physical(logical_call, attempt, request)
+        self._run(request).record_model_physical(request)
         return handler(request)
 
     @override
@@ -391,15 +658,7 @@ class ModelPhysicalObserverMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        ctx = _ACTIVE_LOGICAL_CALL.get()
-        if ctx is None:
-            logical_call = self._collector.next_logical_call()
-            attempt = 1
-        else:
-            logical_call, counter = ctx
-            counter[0] += 1
-            attempt = counter[0]
-        self._collector.record_model_physical(logical_call, attempt, request)
+        self._run(request).record_model_physical(request)
         return await handler(request)
 
 
@@ -415,15 +674,17 @@ class KleeneCompactionObserver:
         task_store: ExtensionData,
         event: CompactionEvent,
     ) -> None:
-        del app_store, task_store
-        self._collector.record_coverage_gap(
+        run = self._collector.for_compaction(task_store, event)
+        if run is None:
+            return
+        run.record_coverage_gap(
             "COMPACTION_UNSUPPORTED",
             "Context compaction occurred; compaction-aware verification is not yet enabled, so PASS cannot be claimed.",
             details={
                 "transform_kind": event.transform_kind,
                 "compacted_message_count": event.compacted_message_count,
                 "kept_message_count": event.kept_message_count,
-                "run_id": event.run_id,
+                "run_id": run.run_id,
             },
         )
 
@@ -441,60 +702,21 @@ class KleeneMiddlewareContributor:
         mount_model_physical: bool = True,
     ) -> None:
         self._collector = collector
-        self._mount_tool_raw = mount_tool_raw
-        self._mount_tool_visible = mount_tool_visible
-        self._mount_model_logical = mount_model_logical
-        self._mount_model_physical = mount_model_physical
+        self._observers = (
+            (mount_tool_visible, ToolVisibleObserverMiddleware),
+            (mount_tool_raw, ToolRawObserverMiddleware),
+            (mount_model_logical, ModelLogicalObserverMiddleware),
+            (mount_model_physical, ModelPhysicalObserverMiddleware),
+        )
 
-    def contribute_middlewares(self, app_store: Any, ctx: AgentBuildContext) -> list[MiddlewarePlacement]:
-        del app_store
+    def contribute_middlewares(self, app_store: ExtensionData, ctx: AgentBuildContext) -> list[MiddlewarePlacement]:
         if ctx.scope == AgentScope.SUBAGENT:
-            # Record explicit coverage gap so subagent runs cannot yield a misleading PASS
-            # before per-subagent isolation is implemented.
-            self._collector.record_coverage_gap(
-                "SUBAGENT_UNSUPPORTED",
-                "Subagent scope observed before subagent isolation is supported; verdict downgraded to UNKNOWN.",
-                details={"agent_name": ctx.agent_name},
-            )
+            self._collector.observe_subagent_build(ctx.agent_name)
             return []
 
-        placements: list[MiddlewarePlacement] = []
-        stages: set[str] = set()
-        if self._mount_tool_visible:
-            stages.add("tool_visible")
-            placements.append(
-                MiddlewarePlacement(
-                    ToolVisibleObserverMiddleware(self._collector),
-                    Placement.TOOL_VISIBLE,
-                    scope=AgentScope.LEAD,
-                )
-            )
-        if self._mount_tool_raw:
-            stages.add("tool_raw")
-            placements.append(
-                MiddlewarePlacement(
-                    ToolRawObserverMiddleware(self._collector),
-                    Placement.TOOL_RAW,
-                    scope=AgentScope.LEAD,
-                )
-            )
-        if self._mount_model_logical:
-            stages.add("model_logical")
-            placements.append(
-                MiddlewarePlacement(
-                    ModelLogicalObserverMiddleware(self._collector),
-                    Placement.MODEL_LOGICAL,
-                    scope=AgentScope.LEAD,
-                )
-            )
-        if self._mount_model_physical:
-            stages.add("model_physical")
-            placements.append(
-                MiddlewarePlacement(
-                    ModelPhysicalObserverMiddleware(self._collector),
-                    Placement.MODEL_PHYSICAL,
-                    scope=AgentScope.LEAD,
-                )
-            )
-        self._collector.mark_mounted_stages(stages)
-        return placements
+        observers = [observer for enabled, observer in self._observers if enabled]
+        stages = frozenset(observer.placement.value for observer in observers)
+        return [
+            MiddlewarePlacement(observer(self._collector, stages), observer.placement, scope=AgentScope.LEAD)
+            for observer in observers
+        ]

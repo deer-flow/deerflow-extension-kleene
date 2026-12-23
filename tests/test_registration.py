@@ -6,20 +6,41 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
-from deerflow.extensions.registry import ExtensionRegistry
+import pytest
+from deerflow_extension_api import ExtensionRegistry
 
-from deerflow_extension_kleene import install
-
-
-def test_disabled_config_skips_registration() -> None:
-    assert install(object(), {"enabled": False}) is None  # type: ignore[arg-type]
+from deerflow_extension_kleene import DeerFlowKleeneCollector, install
 
 
-def test_enabled_config_registers_middleware_and_compaction_observer(tmp_path: Path) -> None:
-    registry = ExtensionRegistry()
-    with registry.attributed_to("deerflow-extension-kleene"):
-        install(registry, {"enabled": True, "trace_path": str(tmp_path / "trace.jsonl")})
-    loaded = registry.build()
-    assert loaded.has_middleware_contributors is True
-    assert len(loaded.context_compaction_observers) == 1
+@pytest.mark.parametrize("disabled", [False, 0, "false", "0", "No", " OFF "])
+def test_disabled_config_skips_registration(disabled: object) -> None:
+    registry = Mock(spec=ExtensionRegistry)
+    install(registry, {"enabled": disabled})
+    assert not registry.method_calls
+
+
+@pytest.mark.parametrize(
+    ("config", "legacy"),
+    [
+        ({}, False),
+        ({"enabled": "YES", "allow_legacy_dangling_marker": "false"}, False),
+        ({"enabled": True, "allow_legacy_dangling_marker": "on"}, True),
+    ],
+)
+def test_registration_and_defaults(tmp_path: Path, config: dict, legacy: bool) -> None:
+    registry = Mock(spec=ExtensionRegistry)
+    install(registry, {**config, "trace_path": str(tmp_path / "trace.jsonl")})
+    registry.task_lifecycle.assert_called_once()
+    registry.middlewares.assert_called_once()
+    registry.context_compaction_observer.assert_called_once()
+    collector = registry.task_lifecycle.call_args.args[0]
+    assert isinstance(collector, DeerFlowKleeneCollector)
+    assert collector.allow_legacy_dangling_marker is legacy
+    assert not list(tmp_path.iterdir())
+
+
+def test_invalid_boolean_is_rejected() -> None:
+    with pytest.raises(ValueError, match="boolean"):
+        install(Mock(spec=ExtensionRegistry), {"enabled": "maybe"})

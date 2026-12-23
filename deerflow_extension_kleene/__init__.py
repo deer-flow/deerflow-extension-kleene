@@ -24,17 +24,27 @@ __all__ = [
 ]
 
 
+def _boolean(value: object) -> bool:
+    if isinstance(value, str):
+        value = value.strip().lower()
+    if value in (False, "false", "0", "no", "off"):
+        return False
+    if value in (True, "true", "1", "yes", "on"):
+        return True
+    raise ValueError(f"Expected a boolean setting, got {value!r}")
+
+
 @extension(api="0.2.16", name="kleene")
 def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None:
-    """Register read-only Kleene middleware and compaction observers on DeerFlow."""
-    if config.get("enabled", True) is False:
+    """Register a shared task router for the read-only observers."""
+    if not _boolean(config.get("enabled", True)):
         return
     trace_path = config.get("trace_path")
-    allow_legacy = bool(config.get("allow_legacy_dangling_marker", True))
     collector = DeerFlowKleeneCollector(
         trace_path=str(trace_path) if trace_path else None,
-        allow_legacy_dangling_marker=allow_legacy,
+        allow_legacy_dangling_marker=_boolean(config.get("allow_legacy_dangling_marker", False)),
     )
+    registry.task_lifecycle(collector)
     registry.middlewares(KleeneMiddlewareContributor(collector))
     registry.context_compaction_observer(KleeneCompactionObserver(collector))
 
