@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "kleene.verifier",
+  "category": "governance",
+  "icon": "shield-alert",
+  "locales": {
+    "zh-CN": {
+      "title": "Kleene 工具调用三态一致性验证",
+      "description": "通过只读扩展观察点记录工具原始结果、模型可见结果与物理模型请求摘要，离线输出严格的 PASS / FAIL / UNKNOWN 三态一致性结论。",
+      "usage": [
+        {
+          "title": "配置轨迹输出路径",
+          "description": "在扩展配置中设置 trace_path，运行带工具调用的任务即可写入脱敏摘要格式的 kleene.v1 JSONL 轨迹。"
+        },
+        {
+          "title": "离线执行三态验证",
+          "description": "使用 kleene verify <trace.jsonl> 获取 PASS / FAIL / UNKNOWN 结论及具体反例；遇到未覆盖的压缩或子代理边界时严格返回 UNKNOWN。"
+        }
+      ]
+    },
+    "en-US": {
+      "title": "Kleene Three-Valued Runtime Verifier",
+      "description": "Records read-only digests across TOOL_RAW, TOOL_VISIBLE, and MODEL_PHYSICAL boundaries and produces strict PASS / FAIL / UNKNOWN consistency verdicts.",
+      "usage": [
+        {
+          "title": "Configure a trace path",
+          "description": "Set trace_path in the extension configuration and run tool-using tasks to emit digest-only kleene.v1 JSONL traces."
+        },
+        {
+          "title": "Verify traces offline",
+          "description": "Run `kleene verify <trace.jsonl>` for a strict PASS / FAIL / UNKNOWN verdict with concrete counterexamples; unsupported compaction or subagent scopes strictly yield UNKNOWN."
+        }
+      ]
+    }
+  }
+}
