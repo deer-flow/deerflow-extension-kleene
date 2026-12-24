@@ -105,6 +105,10 @@ Use `kleene doctor run.jsonl --require children --require handoff` to check real
 
 For ordinary `task` calls, the task store associates a worker with its parent. An explicitly observed dispatch sequence disambiguates repeated call IDs. Without it, a repeated ID stays inconclusive. An independently observed final text or a complete direct-return batch is checked against the parent envelope. The receipt's own digest is checked separately. Unknown result formats, polling timeouts and unlinked batch items may leave the handoff unverified. The parent response can still be checked against the model interface and optional SDK hook.
 
+DeerFlow v2.2.0 disables recursive delegation in the standard `task` tool. When a host supplies nested task events, Kleene follows explicit parent task IDs within each run and thread. Ambiguous parents cannot establish a handoff. Unowned events never create separate traces. Late completion updates the original lead report.
+
+The final output can be a string or a list of text blocks. Kleene follows the host's newline rules for text. Mixed media and incomplete batches leave the parent text comparison unverified. For a complete direct-return batch, Kleene can still detect a changed tool result by comparing the original content digests.
+
 The report lists input and output for direct children separately from the parent. A parent receipt and per-request counts for the same child are never added together. Inconsistent totals are flagged and the affected value is omitted. Cross-round repeated delegations are advisory. Cancellation, retries, identical requests and out-of-order completion alone do not prove corruption.
 
 ## Verification

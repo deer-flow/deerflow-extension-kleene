@@ -36,8 +36,7 @@ def _boolean(value: object) -> bool:
     raise ValueError(f"Expected a boolean setting, got {value!r}")
 
 
-def _alerts(config: Mapping[str, Any]) -> LiveAlerts | None:
-    settings = config.get("live_alerts", False)
+def _alerts(settings: object, language: str | None) -> LiveAlerts | None:
     if settings is False:
         return None
     if settings is True:
@@ -45,7 +44,7 @@ def _alerts(config: Mapping[str, Any]) -> LiveAlerts | None:
     if not isinstance(settings, Mapping) or settings.keys() - {"attempts", "repeat", "input_budget"}:
         raise ValueError("live_alerts expects a boolean or settings for repeat, attempts and input_budget")
     try:
-        return LiveAlerts(**settings, lang=config.get("report_language") or "auto")
+        return LiveAlerts(**settings, lang=language or "auto")
     except ValueError as exc:
         raise ValueError(f"Invalid live_alerts settings: {exc}") from exc
 
@@ -57,16 +56,18 @@ def configured_collector(config: Mapping[str, Any]) -> DeerFlowKleeneCollector:
         not isinstance(trace_path, (str, PathLike)) or not str(trace_path).strip() or "\0" in str(trace_path)
     ):
         raise ValueError("trace_path must be a non-empty path")
-    return DeerFlowKleeneCollector(
+    collector = DeerFlowKleeneCollector(
         trace_path=str(trace_path) if trace_path else None,
         allow_legacy_dangling_marker=_boolean(config.get("allow_legacy_dangling_marker", False)),
         report_language=config.get("report_language"),
-        alerts=_alerts(config),
         require_sdk=_boolean(config.get("require_sdk", False)),
         observe_subagents=_boolean(config.get("observe_subagents", True)),
         observe_compaction=_boolean(config.get("observe_compaction", False)),
         require_summary_inputs=_boolean(config.get("require_summary_inputs", False)),
     )
+    # Validate the shared report language before attributing any error to alert thresholds.
+    collector.alerts = _alerts(config.get("live_alerts", False), collector.report_language)
+    return collector
 
 
 @extension(api="0.2.9", name="kleene")

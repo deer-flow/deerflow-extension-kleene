@@ -646,9 +646,10 @@ def test_log_only_report_needs_no_trace_directory(caplog, tmp_path):
     asyncio.run(exercise())
 
 
-def test_invalid_report_language_rejected():
+@pytest.mark.parametrize("alerts", [False, True, {"repeat": 3}])
+def test_invalid_report_language_rejected(alerts):
     with pytest.raises(ValueError, match="report_language"):
-        _Stack(report_language="yes")
+        _Stack(report_language="yes", live_alerts=alerts)
 
 
 @pytest.mark.parametrize(

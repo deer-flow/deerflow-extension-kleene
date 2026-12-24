@@ -65,6 +65,7 @@ from kleene import (
     resolve_language,
 )
 from kleene.adapters.langgraph import observation_messages, observe_tool_calls, tool_result
+from kleene.schema import MAX_TASK_DEPTH
 from kleene.sdk import plain_text_digest
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -202,6 +203,23 @@ def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _terminal_text(content: Any) -> str | None:
+    """Match DeerFlow's text projection without silently discarding non-text blocks."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    parts = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            block = block.get("text")
+        if not isinstance(block, str):
+            return None
+        if block:
+            parts.append(block)
+    return "\n".join(parts)
+
+
 def _receipt(raw: ToolRawRecord, msg: ToolMessage) -> TaskReturn:
     """Decode only the documented, unmodified plain-text wrapper.
 
@@ -255,6 +273,9 @@ class _Run:
     child_index: int = 0
     final_sha256: str | None = None
     hosted: bool = False
+    detached: bool = False
+    depth: int = 0
+    _tasks: dict[str, ReferenceType[_Run] | None] = field(default_factory=dict, repr=False)
     before_summary: tuple[tuple[str, ...], str | None] | None = None
     summary_calls: list[tuple[str, tuple[str, ...] | None]] = field(default_factory=list)
     direct_seqs: set[int] = field(default_factory=set)
@@ -275,6 +296,21 @@ class _Run:
 
     def __post_init__(self):
         self.checks = RuntimeChecks(self.bundle, self._lock, self._emit, self.alerts, self.require_sdk)
+        # One index per lead execution. A reused task ID stays ambiguous even
+        # after one of its stores is collected. Never retain a store for lookup.
+        self._tasks[self.task_id] = None if self.task_id in self._tasks else ref(self)
+
+    @classmethod
+    def unbound(cls) -> _Run:
+        """Isolate unidentified observations from tracing and standalone retention."""
+        return cls("unbound", "", "unbound", "unbound", None, False, detached=True)
+
+    @property
+    def root(self) -> _Run:
+        owner = self
+        while owner.parent is not None:
+            owner = owner.parent
+        return owner
 
     def _emit(self, write: Callable[[JsonlTraceSink], None]) -> None:
         # Graph assembly may follow task start. Emit metadata with the first
@@ -400,6 +436,8 @@ class _Run:
                 child=child,
                 child_index=index,
                 hosted=True,
+                depth=self.depth + 1,
+                _tasks=self._tasks,
                 bundle=child.evidence,
                 _lock=self._lock,
             )
@@ -413,7 +451,7 @@ class _Run:
         if not self.direct_seqs or not self.bundle.model_physical:
             return None
         start = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], AIMessage)), None)
-        if start is None:
+        if start is None or not messages[start].tool_calls or messages[start].invalid_tool_calls:
             return None
         calls = observe_tool_calls(messages[start])
         tail = messages[start + 1 :]
@@ -434,7 +472,7 @@ class _Run:
             cid = call.tool_call_id
             msg = results.get(cid)
             matches = [r for r in self.bundle.tool_raw if r.tool_call_id == cid and r.exec_seq in finished]
-            if not cid or len(matches) != 1 or msg is None or not isinstance(msg.content, str):
+            if not cid or len(matches) != 1 or msg is None:
                 return None
             raw = matches[0]
             if (
@@ -445,12 +483,15 @@ class _Run:
             ):
                 return None
             direct.append(DirectDelivery(self.run_id, self.caller, raw.exec_seq, cid, content_sha256(msg.content)))
-            if msg.content:
-                texts.append(msg.content)
+            texts.append(_terminal_text(msg.content))
+        # A complete batch still proves a changed tool payload even if one
+        # result cannot be projected to the text delivered to the parent.
         for item in direct:
             self.bundle.direct.append(item)
             self._emit(lambda sink: sink.write_direct(item))
-        return "\n\n".join(texts) or None
+        if None in texts:
+            return None
+        return "\n\n".join(text for text in texts if text) or None
 
     def stop_child(self, info: TaskInfo, outcome: TaskOutcome) -> None:
         with self._lock:
@@ -788,19 +829,22 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
             run = self._start(info.run_id or info.task_id, info.thread_id, info.task_id)
             run.hosted = True
             return run
-        if info.parent_task_id:
-            with self._lock:
-                if parent := self._lookup("", info.thread_id, task_id=info.parent_task_id):
-                    if not self.observe_subagents:
-                        return parent
-                    # The task tool uses the dispatch call ID as the store scope. A batch
-                    # item, different run or detached execution may not carry that key.
-                    call_id = scope_id if info.run_id == parent.run_id and scope_id != info.task_id else ""
-                    return parent.start_child(info, call_id)
-        # Never silently attach an unowned branch to a lead with a matching run ID.
-        detached = self._new(info.task_id, info.thread_id, info.task_id)
-        self._mark_subagent(detached, info.agent_name)
-        return detached
+        with self._lock:
+            if not self.observe_subagents:
+                parent = self._lookup("", info.thread_id, task_id=info.parent_task_id) if info.parent_task_id else None
+                return parent or _Run.unbound()
+            # The external call ID may repeat across sibling workers. Only the
+            # host's parent task ID within this particular run establishes ownership.
+            root = self._lookup(info.run_id, info.thread_id) if info.run_id else None
+            if root is None or root.stopped:
+                return _Run.unbound()
+            entry = root._tasks.get(info.parent_task_id) if info.parent_task_id else None
+            parent = entry() if entry else None
+            if parent is None or parent.stopped or parent.task_id == info.task_id or parent.depth >= MAX_TASK_DEPTH:
+                self._mark_subagent(root, info.agent_name)
+                return _Run.unbound()
+            # A batch item without a distinct dispatch ID has no provable receipt.
+            return parent.start_child(info, scope_id if scope_id != info.task_id else "")
 
     def _stored_run(self, store: ExtensionData) -> _Run | None:
         if run := store.get(_Run):
@@ -830,7 +874,7 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
     @override
     async def on_task_start(self, app_store: ExtensionData, task_store: ExtensionData, info: TaskInfo) -> None:
         run = task_store.get_or_init(_Run, lambda: self._from_info(info, task_store.scope_id))
-        if info.kind == "subagent" and run.child is None:
+        if info.kind == "subagent" and not self.observe_subagents and not run.detached:
             self._mark_subagent(run, info.agent_name)
             if run.stopped:
                 await self.report(run)
@@ -857,8 +901,9 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
             run.parent.checks.boundaries()
             if self._bound() is run:
                 self._current.set(None)
-            if run.parent.stopped:
-                await self.report(run.parent)
+            owner = run.root
+            if owner.stopped:
+                await self.report(owner)
         if run is not None and info.kind == "lead":
             run.record_outcome(outcome)
             if self._bound() is run:
@@ -869,7 +914,7 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
     @contextmanager
     def bind(self, run: _Run) -> Iterator[_Run]:
         """Keep a parent identity available to nested calls and subagent builds."""
-        if run.child is not None:
+        if run.child is not None or run.detached:
             token = self._current.set(ref(run))
             try:
                 yield run
@@ -905,7 +950,7 @@ class DeerFlowKleeneCollector(TaskLifecycleContributor):
     def _bound(self) -> _Run | None:
         binding = self._current.get()
         current = binding() if binding else None
-        return current if current is not None and not current.stopped else None
+        return current if current is not None and not current.stopped and not current.detached else None
 
     def for_request(self, request: ToolCallRequest | ModelRequest, stages: frozenset[str] | None) -> _Run:
         store = task_store_from_runtime(getattr(request, "runtime", None))
@@ -1018,6 +1063,8 @@ class _Observer(AgentMiddleware[AgentState]):
             # The 0.2.9 host passes identity to on_task_start only. Its
             # extension-owned binding is sufficient even without a seeded TaskInfo.
             local = store.get(_Run) if store is not None else None
+            if local is not None and local.detached:
+                return local
             if (info is None and (local is None or local.child is None)) or (
                 info is not None and info.kind != "subagent"
             ):
@@ -1025,7 +1072,7 @@ class _Observer(AgentMiddleware[AgentState]):
                 bound = self._collector._bound()
                 if bound is not None:
                     self._collector._mark_subagent(bound, None)
-                return _Run("unbound", "", "unbound", "unbound", None, False)
+                return _Run.unbound()
         return self._collector.for_request(request, self._stages)
 
     def _observe[T](self, run: _Run, record: Callable[..., T], *args: Any) -> T | None:
@@ -1167,10 +1214,9 @@ class ChildOutputObserver(AgentMiddleware[AgentState]):
                     isinstance(final, AIMessage)
                     and not final.tool_calls
                     and not final.invalid_tool_calls
-                    and isinstance(final.content, str)
-                    and final.content
+                    and (text := _terminal_text(final.content))
                 ):
-                    run.final_sha256 = _text_hash(final.content)
+                    run.final_sha256 = _text_hash(text)
                 elif isinstance(final, ToolMessage) and (text := run.direct_output(messages)):
                     run.final_sha256 = _text_hash(text)
             except (UnicodeError, ValueError, TypeError, AttributeError):
@@ -1314,7 +1360,7 @@ class KleeneCompactionObserver:
                 },
             )
         if run.stopped:
-            owner = run.parent or run
+            owner = run.root
             if owner.stopped:
                 await self._collector.report(owner)
 
