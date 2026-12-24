@@ -107,7 +107,7 @@ For ordinary `task` calls, the task store associates a worker with its parent. A
 
 DeerFlow v2.2.0 disables recursive delegation in the standard `task` tool. When a host supplies nested task events, Kleene follows explicit parent task IDs within each run and thread. Ambiguous parents cannot establish a handoff. Unowned events never create separate traces. Late completion updates the original lead report.
 
-The final output can be a string or a list of text blocks. Kleene follows the host's newline rules for text. Mixed media and incomplete batches leave the parent text comparison unverified. For a complete direct-return batch, Kleene can still detect a changed tool result by comparing the original content digests.
+The final output can be a string or a list of text blocks. Kleene reads each block's string `text` field regardless of its `type` label. Like DeerFlow, it joins nonempty strings with newlines. A block without a string value, an entirely empty response or an incomplete batch leaves the parent text comparison unverified. For a complete direct-return batch, Kleene can still detect a changed tool result by comparing the original content digests.
 
 The report lists input and output for direct children separately from the parent. A parent receipt and per-request counts for the same child are never added together. Inconsistent totals are flagged and the affected value is omitted. Cross-round repeated delegations are advisory. Cancellation, retries, identical requests and out-of-order completion alone do not prove corruption.
 

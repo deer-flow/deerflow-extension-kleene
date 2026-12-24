@@ -211,7 +211,8 @@ def _terminal_text(content: Any) -> str | None:
         return None
     parts = []
     for block in content:
-        if isinstance(block, dict) and block.get("type") == "text":
+        # DeerFlow reads the text field independently of the provider's block type.
+        if isinstance(block, dict):
             block = block.get("text")
         if not isinstance(block, str):
             return None

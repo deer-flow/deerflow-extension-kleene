@@ -102,6 +102,12 @@ def _verify_trace(tmp_path, collector):
     [
         ([{"type": "text", "text": "private-one"}], None, Verdict.PASS),
         ([{"type": "text", "text": "private-one"}], "substituted", Verdict.FAIL),
+        ([{"text": "private-one"}], None, Verdict.PASS),
+        ([{"text": "private-one"}], "substituted", Verdict.FAIL),
+        ([{"type": "output_text", "text": "one"}, {"text": ""}, {"text": "two"}], None, Verdict.PASS),
+        ([{"text": "one"}, {"text": "two"}], "onetwo", Verdict.FAIL),
+        ([{"text": "one"}, {"text": 42}], None, Verdict.UNKNOWN),
+        ([{"text": ""}], None, Verdict.UNKNOWN),
         (["one", {"type": "text", "text": "two"}], None, Verdict.PASS),
         ([{"type": "text", "text": "one"}, {"type": "text", "text": "two"}], "onetwo", Verdict.FAIL),
         ([{"type": "text", "text": "ok"}, {"type": "image", "url": "private"}], None, Verdict.UNKNOWN),
@@ -141,6 +147,8 @@ def summarize(item: str) -> str:
     [
         ("complete", Verdict.PASS, None),
         ("blocks", Verdict.PASS, None),
+        ("typeless", Verdict.PASS, None),
+        ("typeless-wrong-return", Verdict.FAIL, "CHILD_RESULT_DRIFT"),
         ("tamper", Verdict.FAIL, "DIRECT_RESULT_DRIFT"),
         ("tamper-block", Verdict.FAIL, "DIRECT_RESULT_DRIFT"),
         ("changed-shape", Verdict.FAIL, "DIRECT_RESULT_DRIFT"),
@@ -165,6 +173,8 @@ def test_terminal_direct_batch(tmp_path, mode, expected, issue):
 
         def execute(req):
             result = summarize.invoke(req.tool_call)
+            if mode in ("typeless", "typeless-wrong-return"):
+                return result.model_copy(update={"content": [{"text": result.content}]})
             if mode in ("blocks", "tamper-block"):
                 return result.model_copy(update={"content": [{"type": "text", "text": result.content}]})
             if mode == "unsupported" and req.tool_call["id"] == "A":
@@ -190,9 +200,9 @@ def test_terminal_direct_batch(tmp_path, mode, expected, issue):
             messages[-1] = messages[-1].model_copy(update={"content": replacement[mode]})
         text = "artifact-A\n\nartifact-B" if mode == "missing-terminal" else worker.terminal(messages)
         await worker.stop()
-        if mode in ("complete", "blocks", "wrong-return"):
+        if mode in ("complete", "blocks", "typeless", "wrong-return", "typeless-wrong-return"):
             assert text == "artifact-A\n\nartifact-B"
-        lead.receive("dispatch", "preparing" if mode == "wrong-return" else text)
+        lead.receive("dispatch", "preparing" if mode.endswith("wrong-return") else text)
         await lead.stop()
         report = _verify_trace(tmp_path, lead.collector)
         assert report.verdict == expected
@@ -310,6 +320,51 @@ def test_nested_trace_depth_limit_preserves_readable_evidence(tmp_path):
         assert report.verdict == Verdict.UNKNOWN
         assert "SUBAGENT_UNSUPPORTED" in {f.code for f in report.findings}
         assert len(list(lead.collector.bundle_for("run").walk())) == MAX_TASK_DEPTH + 1
+
+    asyncio.run(run())
+
+
+def test_child_start_after_lead_stop_leaves_trace_and_report_unchanged(tmp_path):
+    async def run():
+        collector = DeerFlowKleeneCollector(trace_path=tmp_path, report_language="en")
+        lead = await _lead(collector)
+        lead.model(HumanMessage("work"))
+        await lead.stop()
+        [trace] = tmp_path.glob("*.jsonl")
+        report = trace.with_suffix(".report.txt")
+        before = {trace: trace.read_bytes(), report: report.read_bytes()}
+        late = await lead.child("late", "dispatch")
+        late.model(HumanMessage("late"))
+        await late.stop()
+        assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+        assert _verify_trace(tmp_path, collector).verdict == Verdict.PASS
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["parent-stopped", "self-parent"])
+def test_invalid_child_start_keeps_the_original_handoff(tmp_path, reason):
+    async def run():
+        collector = DeerFlowKleeneCollector(trace_path=tmp_path)
+        lead = await _lead(collector)
+        worker = await lead.child("worker", "dispatch")
+        worker.model(HumanMessage("work"))
+        answer = worker.terminal([AIMessage("done")])
+        if reason == "parent-stopped":
+            await worker.stop()
+        rejected = await worker.child("late" if reason == "parent-stopped" else "worker", "nested")
+        rejected.model(HumanMessage("unowned"))
+        await rejected.stop()
+        if reason == "self-parent":
+            await worker.stop()
+        lead.receive("dispatch", answer)
+        await lead.stop()
+        report = _verify_trace(tmp_path, collector)
+        assert report.verdict == Verdict.UNKNOWN
+        assert [finding.code for finding in report.findings] == ["SUBAGENT_UNSUPPORTED"]
+        [child] = report.children
+        assert child["handoff"] == "PASS" and child["requests"] == 1
+        assert not child["children"]
 
     asyncio.run(run())
 
