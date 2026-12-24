@@ -15,10 +15,15 @@ jobs:
   verify:
     uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@d4e7bdb3206a10778c9c1abbac21d9065aa49496
     with:
+      host_ref: v2.2.0
+
+  verify-named-compaction:
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@d4e7bdb3206a10778c9c1abbac21d9065aa49496
+    with:
       host_ref: 18113de7ae1eb4246291ce836448dfd15914d8d7
 
   build:
-    needs: verify
+    needs: [verify, verify-named-compaction]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

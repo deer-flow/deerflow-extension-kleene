@@ -51,3 +51,12 @@ def test_invalid_trace_path_regular_file_is_rejected_at_install(tmp_path: Path) 
     bad_file.write_text("occupied", encoding="utf-8")
     with pytest.raises(ValueError, match="trace_path"):
         install(Mock(spec=ExtensionRegistry), {"trace_path": str(bad_file)})
+
+
+@pytest.mark.parametrize("leaf", ["run.jsonl", "traces"])
+def test_existing_ancestor_file_is_rejected_at_install(tmp_path: Path, leaf):
+    blocked = tmp_path / "file"
+    blocked.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="trace_path"):
+        install(Mock(spec=ExtensionRegistry), {"trace_path": str(blocked / "missing" / leaf)})
+    assert blocked.read_text(encoding="utf-8") == "keep"
