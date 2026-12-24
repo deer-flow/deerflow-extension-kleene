@@ -9,8 +9,9 @@ import asyncio
 from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import deerflow_extension_api as api
 import pytest
 from deerflow_extension_api import (
     EXTENSION_TASK_STORE_KEY,
@@ -147,7 +148,7 @@ class _Stack:
 
 def test_sequential_runs_compaction_subagent_and_late_delivery(tmp_path: Path) -> None:
     async def exercise():
-        stack = _Stack(trace_path=tmp_path / "traces")
+        stack = _Stack(trace_path=tmp_path / "traces", observe_subagents=False)
         a = await stack.start("a")
         await stack.turn(a, "alpha")
         child = TaskInfo("child", "a", "thread", "subagent", parent_task_id="a")
@@ -195,8 +196,12 @@ def test_overlapping_runs_same_call_id_and_failure_beats_compaction(tmp_path: Pa
             context = await stack.start(name, thread_id=f"thread-{name}")
             await stack.turn(context, name, barrier=barrier, tamper=name == "a")
             if name == "a":
-                event = replace(COMPACTION, thread_id="thread-a", run_id="a")
-                await stack.compaction.on_context_compacted(APP, ExtensionData("event"), event)
+                if hasattr(COMPACTION, "run_id"):
+                    event = replace(COMPACTION, thread_id="thread-a", run_id="a")
+                    store = ExtensionData("event")
+                else:
+                    event, store = COMPACTION, context[EXTENSION_TASK_STORE_KEY]
+                await stack.compaction.on_context_compacted(APP, store, event)
             await stack.stop(context)
 
         await asyncio.gather(run("a"), run("b"))
@@ -235,7 +240,7 @@ def test_task_store_is_authoritative_across_restarts_and_late_events(tmp_path: P
 
 def test_task_and_thread_ids_disambiguate_overlapping_runs() -> None:
     async def exercise():
-        stack = _Stack()
+        stack = _Stack(observe_subagents=False)
         collector = stack.collector
         stores = []
         for thread in ("one", "two", "three"):
@@ -246,10 +251,16 @@ def test_task_and_thread_ids_disambiguate_overlapping_runs() -> None:
             await collector.on_task_start(APP, store, info)
             # A runtime can contain stale caller-supplied values. The host store wins.
             await stack.turn({EXTENSION_TASK_STORE_KEY: store, "run_id": "wrong"}, thread)
-        await stack.compaction.on_context_compacted(
-            APP, ExtensionData("event"), replace(COMPACTION, task_id="task-one")
-        )
-        await stack.compaction.on_context_compacted(APP, ExtensionData("event"), replace(COMPACTION, thread_id="two"))
+        if hasattr(COMPACTION, "task_id"):
+            await stack.compaction.on_context_compacted(
+                APP, ExtensionData("event"), replace(COMPACTION, task_id="task-one")
+            )
+            await stack.compaction.on_context_compacted(
+                APP, ExtensionData("event"), replace(COMPACTION, thread_id="two")
+            )
+        else:
+            for store in stores[:2]:
+                await stack.compaction.on_context_compacted(APP, store, COMPACTION)
         child = TaskInfo("child", "child-run", "one", "subagent", parent_task_id="task-one")
         await asyncio.create_task(collector.on_task_start(APP, ExtensionData("child"), child), context=Context())
         for store in stores:
@@ -543,3 +554,662 @@ def test_default_read_accessors_do_not_mutate_or_evict_recent_runs() -> None:
         assert len(collector._recent) == collector.MAX_RECENT_RUNS
 
     asyncio.run(exercise())
+
+
+def test_reused_ids_in_history_report_first_error_without_payloads(tmp_path: Path) -> None:
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="zh")
+        context = await stack.start("poll")
+        call = _call("private-argument")
+        first = await stack.tool(context, call, result=_result(_call("private-first")))
+        earlier = AIMessage("", tool_calls=[call])
+        await stack.model(context, [earlier, first])
+        second = await stack.tool(context, call, result=_result(_call("private-second")))
+        await stack.model(context, [earlier, second, AIMessage("", tool_calls=[call]), first])
+        assert not list(tmp_path.glob("*.report.txt"))
+        await stack.stop(context)
+        [trace] = tmp_path.glob("*.jsonl")
+        snapshot = read_jsonl(trace)
+        assert [r.visible_count for r in snapshot.model_physical] == [1, 2]
+        assert KleeneVerifier().verify(snapshot) == stack.collector.verify("poll")
+        report = trace.with_suffix(".report.txt").read_text(encoding="utf-8")
+        assert "FAIL" in report and "第 2 次请求" in report and "下一步" in report
+        assert "private-" not in trace.read_text(encoding="utf-8") + report
+        assert "REQUEST_TOOL_RESULT_DRIFT" in report
+
+    asyncio.run(exercise())
+
+
+def test_late_compaction_refreshes_its_own_report(tmp_path: Path) -> None:
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="en")
+        a = await stack.start("first")
+        await stack.turn(a, "one")
+        await stack.stop(a)
+        [earlier] = tmp_path.glob("*.report.txt")
+        assert earlier.read_text(encoding="utf-8").startswith("PASS")
+        b = await stack.start("next")
+        await stack.turn(b, "two")
+        await stack.stop(b)
+        await stack.compaction.on_context_compacted(APP, a[EXTENSION_TASK_STORE_KEY], COMPACTION)
+        assert earlier.read_text(encoding="utf-8").startswith("UNKNOWN")
+        [later] = set(tmp_path.glob("*.report.txt")) - {earlier}
+        assert later.read_text(encoding="utf-8").startswith("PASS")
+
+    asyncio.run(exercise())
+
+
+def test_report_is_opt_in_and_cannot_overwrite_existing_files(tmp_path: Path) -> None:
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path)
+        ctx = await stack.start("plain")
+        await stack.turn(ctx, "value")
+        await stack.stop(ctx)
+        assert not list(tmp_path.glob("*.report.txt"))
+        occupied = tmp_path / "run.report.txt"
+        occupied.write_text("keep", encoding="utf-8")
+        enabled = _Stack(trace_path=tmp_path / "run.jsonl", report_language="en")
+        ctx = await enabled.start("report")
+        await enabled.turn(ctx, "value")
+        await enabled.stop(ctx)
+        assert occupied.read_text(encoding="utf-8") == "keep"
+        assert enabled.collector.verify("report").verdict is Verdict.PASS
+
+    asyncio.run(exercise())
+
+
+def test_report_errors_cannot_interrupt_lifecycle(tmp_path: Path, monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        raise OSError("sensitive/path")
+
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="zh")
+        ctx = await stack.start("failure")
+        await stack.turn(ctx, "value")
+        monkeypatch.setattr("deerflow_extension_kleene.adapter.diagnose", fail)
+        await stack.stop(ctx)
+        assert stack.collector.verify("failure").verdict is Verdict.PASS
+        assert "report" in caplog.text.lower() and "sensitive/path" not in caplog.text
+
+    asyncio.run(exercise())
+
+
+def test_log_only_report_needs_no_trace_directory(caplog, tmp_path):
+    async def exercise():
+        stack = _Stack(report_language="zh")
+        ctx = await stack.start("only-log")
+        await stack.turn(ctx, "secret-path", tamper=True)
+        await stack.stop(ctx)
+        assert "REQUEST_TOOL_RESULT_DRIFT" in caplog.text
+        assert "secret-path" not in caplog.text and "下一步" in caplog.text
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("alerts", [False, True, {"repeat": 3}])
+def test_invalid_report_language_rejected(alerts):
+    with pytest.raises(ValueError, match="report_language"):
+        _Stack(report_language="yes", live_alerts=alerts)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "word"),
+    [(TaskOutcome.COMPLETED, "已完成"), (TaskOutcome.FAILED, "失败"), (TaskOutcome.ABORTED, "已中止")],
+)
+def test_host_status_is_separate_from_verification(outcome, word, tmp_path):
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="zh")
+        ctx = await stack.start("lead")
+        await stack.turn(ctx, "demo")
+        await stack.stop(ctx, outcome)
+        [trace] = tmp_path.glob("*.jsonl")
+        text = trace.with_suffix(".report.txt").read_text(encoding="utf-8")
+        assert text.startswith("PASS") and "数据真伪" in text
+        assert f"宿主任务 · {word}" in text
+        b = read_jsonl(trace)
+        assert b.host_outcome == outcome.value
+        assert b == stack.collector.bundle_for("lead")
+        assert KleeneVerifier().verify(b).verdict == Verdict.PASS
+        await stack.compaction.on_context_compacted(APP, ctx[EXTENSION_TASK_STORE_KEY], COMPACTION)
+        updated = trace.with_suffix(".report.txt").read_text(encoding="utf-8")
+        assert updated.startswith("UNKNOWN") and f"宿主任务 · {word}" in updated
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_unhashable_block_cannot_interrupt_the_host_or_leave_a_pass(asynchronous, tmp_path):
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="en")
+        ctx = await stack.start("mixed")
+        await stack.turn(ctx, "first")
+        call = _call("second", "b")
+        # Accepted by LangChain, but the mixed key types cannot be sorted for canonical JSON.
+        metadata = {1: "private-row", "count": 1}
+        message = ToolMessage(
+            content=[{"type": "text", "text": "ok", "metadata": metadata}], tool_call_id="b", name="read"
+        )
+        before = message.model_dump_json()
+        tool_request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=Runtime(context=ctx))
+        model_request = ModelRequest(
+            model=FakeListChatModel(responses=["ok"]),
+            messages=[AIMessage(content="", tool_calls=[call]), message],
+            runtime=Runtime(context=ctx),
+        )
+        answer = ModelResponse(result=[AIMessage(content="ok")])
+        handler = AsyncMock if asynchronous else Mock
+        tool = handler(return_value=message)
+        model = handler(return_value=answer)
+        if asynchronous:
+            assert (
+                await stack.visible.awrap_tool_call(tool_request, lambda req: stack.raw.awrap_tool_call(req, tool))
+                is message
+            )
+            assert await stack.physical.awrap_model_call(model_request, model) is answer
+        else:
+            assert (
+                stack.visible.wrap_tool_call(tool_request, lambda req: stack.raw.wrap_tool_call(req, tool)) is message
+            )
+            assert stack.physical.wrap_model_call(model_request, model) is answer
+        tool.assert_called_once_with(tool_request)
+        model.assert_called_once_with(model_request)
+        assert message.model_dump_json() == before
+        await stack.stop(ctx)
+        [trace] = tmp_path.glob("*.jsonl")
+        bundle = read_jsonl(trace)
+        assert bundle == stack.collector.bundle_for("mixed")
+        assert KleeneVerifier().verify(bundle).verdict is Verdict.UNKNOWN
+        assert {g.details["stage"] for g in bundle.coverage_gaps} == {"tool_raw", "tool_visible", "model_physical"}
+        report = trace.with_suffix(".report.txt").read_text("utf8")
+        assert report.startswith("UNKNOWN") and "PARTIAL_HISTORY" in report
+        assert "private-row" not in trace.read_text("utf8") + report
+
+    asyncio.run(exercise())
+
+
+def test_host_handler_errors_are_not_consumed_by_observer_guard():
+    stack = _Stack()
+    error = RuntimeError("host failure")
+    tool = Mock(side_effect=error)
+    request = ToolCallRequest(tool_call=_call("file"), tool=None, state={}, runtime=Runtime(context={}))
+    with pytest.raises(RuntimeError) as failure:
+        stack.visible.wrap_tool_call(request, lambda req: stack.raw.wrap_tool_call(req, tool))
+    assert failure.value is error
+    tool.assert_called_once_with(request)
+
+
+def test_trace_serialization_error_preserves_result(tmp_path, monkeypatch):
+    from kleene import JsonlTraceSink
+
+    def error(*_):
+        raise TypeError("private metadata")
+
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path)
+        ctx = await stack.start("trace")
+        monkeypatch.setattr(JsonlTraceSink, "write_tool_raw", error)
+        await stack.turn(ctx, "retained")
+        await stack.stop(ctx)
+        report = stack.collector.verify("trace")
+        assert report.verdict == Verdict.UNKNOWN
+        assert "TRACE_IO_ERROR" in {f.code for f in report.findings}
+        assert report.stats["tool_raw"] == report.stats["tool_visible"] == 1
+
+    asyncio.run(exercise())
+
+
+def test_auto_report_language_is_stable_within_run_only(tmp_path: Path, monkeypatch) -> None:
+    async def exercise():
+        stack = _Stack(trace_path=tmp_path, report_language="auto")
+        monkeypatch.setenv("TZ", "Asia/Shanghai")
+        first = await stack.start("first")
+        await stack.turn(first, "private")
+        await stack.stop(first)
+        [original] = tmp_path.glob("*.report.txt")
+        assert "已记录" in original.read_text(encoding="utf-8")
+
+        # Later runs can pick a new language. A delayed event still belongs
+        # to its original report, even after the host setting has changed.
+        monkeypatch.setenv("TZ", "Europe/London")
+        second = await stack.start("second")
+        await stack.turn(second, "private", tamper=True)
+        await stack.stop(second)
+        [other] = set(tmp_path.glob("*.report.txt")) - {original}
+        english = other.read_text(encoding="utf-8")
+        assert "First confirmed discrepancy" in english and "Next" in english
+        await stack.compaction.on_context_compacted(APP, first[EXTENSION_TASK_STORE_KEY], COMPACTION)
+        chinese = original.read_text(encoding="utf-8")
+        assert "UNKNOWN" in chinese and "上下文压缩" in chinese and "Next" not in chinese
+        assert other.read_text(encoding="utf-8") == english
+        for path in tmp_path.iterdir():
+            content = path.read_text(encoding="utf-8")
+            assert "Asia/Shanghai" not in content and "Europe/London" not in content
+
+    asyncio.run(exercise())
+
+
+def test_auto_report_in_log_uses_ui_for_multilingual_zone(monkeypatch, caplog) -> None:
+    from kleene import language
+
+    async def exercise():
+        stack = _Stack(report_language="auto")
+        context = await stack.start("log")
+        await stack.turn(context, "never-log-args", tamper=True)
+        await stack.stop(context)
+        assert "下一步" in caplog.text and "never-log-args" not in caplog.text
+
+    monkeypatch.setenv("TZ", "Asia/Singapore")
+    monkeypatch.setattr(language, "_user_language", lambda: "zh_CN")
+    asyncio.run(exercise())
+
+
+def test_live_alerts_before_task_stop_are_isolated_and_advisory(tmp_path, caplog):
+    async def run():
+        stack = _Stack(trace_path=tmp_path, live_alerts={"repeat": 3}, report_language="zh")
+        messages = {}
+        contexts = {}
+        for name in ("first", "second"):
+            contexts[name] = await stack.start(name)
+            messages[name] = []
+        for n in range(2):
+            for name in contexts:
+                call = _call("private-argument", f"id{n}")
+                result = await stack.tool(contexts[name], call)
+                messages[name].extend([AIMessage("", tool_calls=[call]), result])
+        assert "REPEAT_LOOP" not in caplog.text
+        call = _call("private-argument", "last")
+        result = await stack.tool(contexts["first"], call)
+        messages["first"].extend([AIMessage("", tool_calls=[call]), result])
+        assert caplog.text.count("REPEAT_LOOP") == 1 and "private-argument" not in caplog.text
+        assert not list(tmp_path.glob("*.report.txt"))
+        for name in contexts:
+            await stack.model(contexts[name], messages[name])
+            await stack.stop(contexts[name])
+            assert stack.collector.verify(name).verdict == Verdict.PASS
+        assert len(list(tmp_path.glob("*.report.txt"))) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["early", "late", "absent", "unrelated", "tamper", "duplicate"])
+@pytest.mark.skipif(not hasattr(COMPACTION, "task_id"), reason="Host does not emit task-bound compaction events")
+def test_summary_callbacks_join_only_a_unique_state_boundary(tmp_path, when):
+    from deerflow_extension_api import canonical_hash
+
+    async def run():
+        s = _Stack(trace_path=tmp_path, observe_compaction=True, report_language="en")
+        ctx = await s.start("compact")
+        placements = s.contributor.contribute_middlewares(APP, AgentBuildContext(scope=AgentScope.LEAD))
+        observe = next(p.middleware for p in placements if p.placement == Placement.STANDARD)
+        store = ctx[EXTENSION_TASK_STORE_KEY]
+        messages = [HumanMessage("private earlier"), AIMessage("private reply"), HumanMessage("keep me")]
+        before = {"messages": messages}
+        snapshot = list(messages)
+        runtime = Runtime(context=ctx)
+        assert await observe.abefore_model(before, runtime) is None
+        assert before == {"messages": snapshot}
+        event = CompactionEvent(
+            "summarization",
+            "2",
+            tuple(canonical_hash(m.content) for m in messages[:2]),
+            canonical_hash("unrelated" if when == "unrelated" else "private summary"),
+            2,
+            1,
+            task_id="compact",
+            run_id="compact",
+            thread_id="thread",
+        )
+
+        async def notify():
+            await s.compaction.on_context_compacted(APP, store, event)
+
+        if when in ("early", "tamper", "unrelated"):
+            await notify()
+        kept = [HumanMessage("tampered")] if when == "tamper" else messages[2:]
+        after = {"messages": kept, "summary_text": "private summary"}
+        req = ModelRequest(model=FakeListChatModel(responses=["ok"]), messages=kept, runtime=runtime, state=after)
+        response = ModelResponse(result=[AIMessage(content="done")])
+        assert s.physical.wrap_model_call(req, lambda r: response) is response
+        await s.stop(ctx)
+        if when in ("late", "duplicate"):
+            assert s.collector.verify("compact").verdict == Verdict.UNKNOWN
+            await notify()
+            if when == "duplicate":
+                await notify()
+        [path] = tmp_path.glob("*.jsonl")
+        assert "private" not in path.read_text(encoding="utf8")
+        b = read_jsonl(path)
+        assert b == s.collector.bundle_for("compact")
+        verdict = KleeneVerifier().verify(b).verdict
+        assert verdict == ("PASS" if when in ("early", "late") else "UNKNOWN")
+        assert path.with_suffix(".report.txt").read_text(encoding="utf8").startswith(verdict.value)
+
+    asyncio.run(run())
+
+
+def test_async_sdk_and_final_usage_flow_into_trace_and_report(tmp_path, caplog):
+    import json
+
+    from kleene import sdk_request_hook
+
+    async def run():
+        stack = _Stack(trace_path=tmp_path, live_alerts={"input_budget": 8}, report_language="zh", require_sdk=True)
+        ctx = await stack.start("sdk")
+        call = _call("alpha")
+        msg = await stack.tool(ctx, call)
+        request = ModelRequest(
+            model=FakeListChatModel(responses=["ok"]),
+            messages=[AIMessage("", tool_calls=[call]), msg],
+            runtime=Runtime(context=ctx),
+        )
+        response = ModelResponse(
+            result=[
+                AIMessage(
+                    "reply",
+                    usage_metadata={
+                        "input_tokens": 10,
+                        "output_tokens": 2,
+                        "total_tokens": 12,
+                        "input_token_details": {"cache_read": 5},
+                    },
+                )
+            ]
+        )
+        hook = sdk_request_hook("openai-responses", asynchronous=True)
+
+        async def send(req):
+            assert req is request
+            payload = {
+                "input": [
+                    {
+                        "type": "function_call",
+                        "call_id": "shared",
+                        "name": "read",
+                        "arguments": json.dumps({"path": "alpha"}),
+                    },
+                    {"type": "function_call_output", "call_id": "shared", "output": "changed-private"},
+                ]
+            }
+            await hook(Mock(content=json.dumps(payload).encode()))
+            assert "SDK_RESULT_DRIFT" in caplog.text
+            return response
+
+        assert await stack.physical.awrap_model_call(request, send) is response
+        assert "INPUT_BUDGET" in caplog.text
+        assert "changed-private" not in caplog.text
+        await stack.stop(ctx)
+        assert stack.collector.verify("sdk").verdict == Verdict.FAIL
+        [trace] = tmp_path.glob("*.jsonl")
+        b = read_jsonl(trace)
+        assert b == stack.collector.bundle_for("sdk")
+        assert len(b.sdk_requests) == len(b.token_usage) == 1
+        assert b.token_usage[0].cache_read_tokens == 5
+        assert "changed-private" not in trace.read_text(encoding="utf-8")
+        text = trace.with_suffix(".report.txt").read_text(encoding="utf-8")
+        assert "SDK_RESULT_DRIFT" in text and "输入 10" in text and "缓存读取 5" in text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("config", [{"repeat": True}, {"input_budget": 0}, {"invalid_key": 2}, "yes"])
+def test_invalid_live_config(config):
+    with pytest.raises(ValueError, match="live_alerts"):
+        _Stack(live_alerts=config)
+
+
+@pytest.mark.parametrize(
+    "mode", ["full", "unrelated", "missing", "duplicated", "disabled", "swapped", "conflict", "missing_state"]
+)
+def test_unscoped_compaction_cannot_be_assigned_by_arrival_time(mode, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from kleene import diagnose
+
+    import deerflow_extension_kleene.adapter as adapter
+
+    monkeypatch.setattr(adapter, "_UNSCOPED_COMPACTION", True, raising=False)
+
+    async def run():
+        enabled = mode != "disabled"
+        s = _Stack(
+            trace_path=tmp_path, report_language="en", observe_compaction=enabled, require_summary_inputs=enabled
+        )
+        # v2.2.0 uses private extension storage, without a host-seeded TaskInfo.
+        store = ExtensionData("job")
+        info = TaskInfo("job", "job", "t", "lead")
+        await s.collector.on_task_start(APP, store, info)
+        runtime = Runtime(context={EXTENSION_TASK_STORE_KEY: store})
+        msgs = [HumanMessage("old"), AIMessage("answer"), HumanMessage("keep")]
+        if enabled:
+            placements = s.contributor.contribute_middlewares(APP, AgentBuildContext(scope=AgentScope.LEAD))
+            pre = next(p.middleware for p in placements if p.placement == Placement.STANDARD)
+            pre.before_model({"messages": msgs}, runtime)
+        req = api.SystemModelRequest(messages="<new_messages>\nHuman: old\nAI: answer\n</new_messages>")
+        result = api.SystemModelResult(response=AIMessage(content="foreign" if mode == "unrelated" else "short"))
+        if enabled and mode != "missing":
+            for _ in range(2 if mode == "duplicated" else 1):
+                await s.compaction.on_system_model_call(APP, store, api.SystemOperationKind.SUMMARIZATION, req, result)
+        detached = SimpleNamespace(
+            transform_kind="summarization",
+            transform_version="2",
+            source_content_hashes=(),
+            output_content_hash="f" * 64,
+            compacted_message_count=0,
+            kept_message_count=0,
+        )
+        await s.compaction.on_context_compacted(APP, ExtensionData("detached"), detached)
+        retained = [HumanMessage("wrong")] if mode == "swapped" else msgs[2:]
+        state = {"messages": retained, "summary_text": "short"}
+        if mode == "conflict":
+            state["messages"] = msgs
+        if mode == "missing_state":
+            del state["summary_text"]
+        request = ModelRequest(
+            model=FakeListChatModel(responses=["ok"]), messages=retained, state=state, runtime=runtime
+        )
+        s.physical.wrap_model_call(request, lambda _: ModelResponse(result=[AIMessage(content="done")]))
+        await s.collector.on_task_stop(APP, store, info, TaskOutcome.COMPLETED)
+        [path] = tmp_path.glob("*.jsonl")
+        b = read_jsonl(path)
+        assert b == s.collector.bundle_for("job")
+        d = diagnose(b)
+        assert d["verdict"] == ("PASS" if mode == "full" else "UNKNOWN")
+        # A second check can still return UNKNOWN after a spurious join.
+        # Do not count that join as an independently observed summary input.
+        assert len(b.compactions) == d["continuity"]["summary_inputs_observed"] == int(mode == "full")
+        assert '"old"' not in path.read_text(encoding="utf8")
+        assert store.get(TaskInfo) is None
+
+    asyncio.run(run())
+
+
+def test_unseeded_store_prevents_child_evidence_mixing():
+    async def run():
+        s = _Stack()
+        parent = await s.start("job")
+        ci = TaskInfo("child", "job", "thread", "subagent", parent_task_id="job")
+        store = ExtensionData("delegation")
+        await s.collector.on_task_start(APP, store, ci)
+        phases = s.contributor.contribute_middlewares(APP, AgentBuildContext(scope=AgentScope.SUBAGENT))
+        physical = next(p.middleware for p in phases if p.placement == Placement.MODEL_PHYSICAL)
+        model_req = ModelRequest(
+            model=FakeListChatModel(responses=["ok"]),
+            messages=[HumanMessage("hi")],
+            runtime=Runtime(context={EXTENSION_TASK_STORE_KEY: store}),
+        )
+        physical.wrap_model_call(model_req, lambda _: ModelResponse(result=[AIMessage(content="ok")]))
+        await s.collector.on_task_stop(APP, store, ci, TaskOutcome.COMPLETED)
+        await s.stop(parent)
+        bundle = s.collector.bundle_for("job")
+        assert len(bundle.children[0].evidence.model_physical) == 1
+        assert not bundle.model_physical
+        assert store.get(TaskInfo) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mode", ["complete", "partial", "duplicate", "missed", "unknown_format", "unrelated", "limited"]
+)
+@pytest.mark.skipif(not hasattr(COMPACTION, "task_id"), reason="Host does not emit task-bound compaction events")
+def test_summary_call_is_independent_and_only_joined_when_exact(tmp_path, mode):
+    from deerflow_extension_api import SystemModelRequest, SystemModelResult, SystemOperationKind, canonical_hash
+    from kleene import diagnose
+
+    async def run():
+        s = _Stack(trace_path=tmp_path, observe_compaction=True, require_summary_inputs=True)
+        ctx = await s.start("check")
+        phases = s.contributor.contribute_middlewares(APP, AgentBuildContext(scope=AgentScope.LEAD))
+        hook = next(p.middleware for p in phases if p.placement == Placement.STANDARD)
+        store = ctx[EXTENSION_TASK_STORE_KEY]
+        runtime = Runtime(context=ctx)
+        msgs = [HumanMessage("private <&>"), AIMessage("accepted"), HumanMessage("keep")]
+        hook.before_model({"messages": msgs}, runtime)
+        prompt = "<new_messages>\nHuman: private &lt;&amp;&gt;\nAI: accepted\n</new_messages>"
+        if mode == "partial":
+            prompt = prompt.replace("AI: accepted\n", "")
+        if mode == "unknown_format":
+            prompt = "truncated"
+        request = SystemModelRequest(messages=prompt)
+        reply = AIMessage(
+            content="other" if mode == "unrelated" else "new",
+            response_metadata={"finish_reason": "length" if mode == "limited" else "stop"},
+        )
+        if mode != "missed":
+            for _ in range(2 if mode == "duplicate" else 1):
+                await s.compaction.on_system_model_call(
+                    APP, store, SystemOperationKind.SUMMARIZATION, request, SystemModelResult(response=reply)
+                )
+        event = CompactionEvent(
+            "summarization",
+            "2",
+            tuple(canonical_hash(m.content) for m in msgs[:-1]),
+            canonical_hash("new"),
+            2,
+            1,
+            task_id="check",
+            run_id="check",
+            thread_id="thread",
+        )
+        await s.compaction.on_context_compacted(APP, store, event)
+        state = {"messages": msgs[-1:], "summary_text": "new"}
+        req = ModelRequest(
+            model=FakeListChatModel(responses=["ok"]), messages=state["messages"], state=state, runtime=runtime
+        )
+        s.physical.wrap_model_call(req, lambda _: ModelResponse(result=[AIMessage(content="done")]))
+        await s.stop(ctx)
+        [file] = tmp_path.glob("*.jsonl")
+        assert "private" not in file.read_text(encoding="utf8")
+        b = read_jsonl(file)
+        assert b == s.collector.bundle_for("check")
+        result = diagnose(b)
+        assert result["continuity"]["summary_inputs_observed"] == int(mode == "complete")
+        assert result["verdict"] == ("PASS" if mode == "complete" else "UNKNOWN")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mode", ["ok", "swap", "in_child", "failed", "late", "missing", "stamp", "unstamped", "delayed_stop"]
+)
+def test_forked_delegations_are_checked_on_both_sides(mode, tmp_path):
+    from deerflow.tools.builtins.task_tool import _task_result_command
+    from kleene import diagnose
+
+    async def run():
+        s = _Stack(trace_path=tmp_path, report_language="zh")
+        ctx = await s.start("lead")
+
+        async def one(name):
+            cid = "call-" + name
+            info = TaskInfo(
+                "child-" + name, "lead", "thread", "subagent", parent_task_id="lead", agent_name="shared-worker"
+            )
+            store = ExtensionData(cid)
+            if hasattr(info, "stop"):
+                store.set(info)
+            await s.collector.on_task_start(APP, store, info)
+            placements = s.contributor.contribute_middlewares(
+                APP, AgentBuildContext(scope=AgentScope.SUBAGENT, agent_name="shared-worker")
+            )
+            by_stage = {p.placement: p.middleware for p in placements}
+            assert all(p.scope == AgentScope.SUBAGENT for p in placements)
+            local_ctx = {EXTENSION_TASK_STORE_KEY: store}
+            child = object.__new__(_Stack)
+            child.visible = by_stage[Placement.TOOL_VISIBLE]
+            child.raw = by_stage[Placement.TOOL_RAW]
+            child.logical = by_stage[Placement.MODEL_LOGICAL]
+            child.physical = by_stage[Placement.MODEL_PHYSICAL]
+            await child.turn(local_ctx, "inner-private-" + name, tamper=mode == "in_child" and name == "b")
+            status = "failed" if mode == "failed" and name == "b" else "completed"
+            value = "reply-private-" + name
+            if mode != "missing":
+                state = {"messages": [AIMessage(content=value)]}
+                assert await by_stage[Placement.STANDARD].aafter_agent(state, Runtime(context=local_ctx)) is None
+                assert state["messages"][0].content == value
+
+            async def stop():
+                await s.collector.on_task_stop(
+                    APP,
+                    store,
+                    replace(info, stop=api.TaskStopDetail(status)) if hasattr(info, "stop") else info,
+                    TaskOutcome.FAILED if status == "failed" else TaskOutcome.COMPLETED,
+                )
+
+            if mode != "delayed_stop":
+                await stop()
+            if name == "a":
+                await asyncio.sleep(0.01)
+            if mode == "swap":
+                value = "reply-private-" + ("b" if name == "a" else "a")
+            cmd = _task_result_command(
+                tool_call_id=cid,
+                status=("polling_timed_out" if mode == "late" else status),
+                result=value if status == "completed" else None,
+                error="private-error" if status == "failed" else None,
+                usage={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70},
+            )
+            result = cmd.update["messages"][0]
+            if mode == "stamp":
+                result.additional_kwargs["subagent_result_sha256"] = "0" * 64
+            if mode == "unstamped":
+                result.additional_kwargs.pop("subagent_result_sha256", None)
+            call = {"id": cid, "name": "task", "args": {"text": name}, "type": "tool_call"}
+            await s.tool(ctx, call, result=cmd)
+            return call, result, stop
+
+        # Child callbacks do not inherit the parent ContextVar in all hosts.
+        rows = await asyncio.gather(*(asyncio.create_task(one(name), context=Context()) for name in "ab"))
+        await s.model(ctx, [AIMessage(content="", tool_calls=[r[0] for r in rows]), rows[1][1], rows[0][1]])
+        await s.stop(ctx)
+        if mode == "delayed_stop":
+            assert s.collector.verify("lead").verdict == Verdict.UNKNOWN
+            for row in rows:
+                await row[2]()
+        [path] = tmp_path.glob("*.jsonl")
+        b = read_jsonl(path)
+        assert b == s.collector.bundle_for("lead")
+        assert "private" not in path.read_text(encoding="utf8")
+        assert len(b.tool_raw) == 2 and len(b.children) == len(b.returns) == 2
+        assert all(len(c.evidence.tool_raw) == 1 for c in b.children)
+        d = diagnose(b, lang="zh")
+        report = path.with_suffix(".report.txt").read_text(encoding="utf8")
+        assert report.startswith(d["verdict"])
+        assert "child-a" in report and "child-b" in report
+        if mode in ("swap", "in_child", "stamp"):
+            assert d["verdict"] == "FAIL"
+            code = {
+                "swap": "CHILD_RESULT_DRIFT",
+                "in_child": "REQUEST_TOOL_RESULT_DRIFT",
+                "stamp": "RETURN_METADATA_DRIFT",
+            }[mode]
+            assert d["first_failure"]["code"] == code
+        elif mode in ("late", "missing", "unstamped"):
+            assert d["verdict"] == "UNKNOWN"
+        else:
+            assert d["verdict"] == "PASS"
+            assert sum(row["input_tokens"] for row in d["children"]) == 100
+            if mode == "failed":
+                assert "失败" in report
+
+    asyncio.run(run())

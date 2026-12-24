@@ -5,9 +5,37 @@
   "icon": "shield-alert",
   "locales": {
     "zh-CN": {
-      "title": "Kleene 工具调用三态一致性验证",
-      "description": "通过只读扩展观察点记录工具原始结果、模型可见结果与物理模型请求摘要，离线输出严格的 PASS / FAIL / UNKNOWN 三态一致性结论。",
+      "title": "Kleene 工具调用诊断",
+      "description": "核对工具执行结果与框架交给模型接口的消息。出现结果错配、重复返回或重试偏差时，指出首次观察到问题的请求和下一步检查建议。",
       "usage": [
+        {
+          "title": "检查安装和输出",
+          "description": "在宿主环境运行 python -m deerflow_extension_kleene doctor --config config.yaml。设置 trace_path 和 report_language。重启 Gateway，或使用 kleene deerflow --print 发起独立任务。"
+        },
+        {
+          "title": "定位子任务交接错误",
+          "description": "observe_subagents 默认开启。报告分开列出子任务状态、内部工具检查和父任务收到的结果。用 kleene doctor run.jsonl --require handoff 核实覆盖范围。"
+        },
+        {
+          "title": "核对压缩边界",
+          "description": "设置 observe_compaction 为 true 后，对照压缩来源、保留状态和未渲染摘要。要求独立确认摘要输入时设置 require_summary_inputs 为 true。无法确认时报告 UNKNOWN。"
+        },
+        {
+          "title": "比较两次执行",
+          "description": "使用 kleene diff before.jsonl after.jsonl 比较两次运行。工具选择、结果或用量变化会单独列出，只有单次执行内可以验证的偏差才会判为故障。"
+        },
+        {
+          "title": "实时提醒和用量",
+          "description": "设置 live_alerts 为 true 可接收重复模式或重试提醒。用映射中的 input_budget 设置输入 Token 阈值。只提醒，不会停止任务。"
+        },
+        {
+          "title": "核对 SDK 并导出复现包",
+          "description": "为专用客户端接入 SDK 请求钩子后，可用 require_sdk 强制核对。用 kleene export run.jsonl --preview 预览本地复现包，分享前请检查保留的事件结构。"
+        },
+        {
+          "title": "任务结束时自动选择报告语言",
+          "description": "设置 report_language 为 auto，按运行主机的时区和语言偏好选择简体中文或英文。可用 zh 或 en 固定语言。若已配置 trace_path，主任务结束时在轨迹旁生成 .report.txt。否则在宿主日志中查看。省略 report_language 可关闭自动报告。"
+        },
         {
           "title": "配置轨迹输出路径",
           "description": "在 config.yaml 的 plugins 配置中设置 trace_path。指定目录时，每次有观测记录的执行会生成独立的 <uuid>.jsonl。指定 .jsonl 文件时，若该文件已存在，则在同一目录下生成带唯一后缀的新文件。省略此项时仅在内存中记录。"
@@ -18,14 +46,42 @@
         },
         {
           "title": "离线执行三态验证",
-          "description": "用 kleene verify <trace.jsonl> 逐个验证轨迹。已证实的违规返回 FAIL。上下文压缩或子代理只影响所属运行，在没有已证实违规时返回 UNKNOWN。覆盖完整且验证通过时返回 PASS。"
+          "description": "使用 kleene diagnose ./kleene-traces --lang zh 检查整个目录。加上 --latest 可查看最近修改的文件。PASS 仅表示已观测的工具交接一致。工具选择、数据真伪、回答正确性和任务成败需另行判断。FAIL 表示有明确偏差，UNKNOWN 表示证据不足。"
         }
       ]
     },
     "en-US": {
-      "title": "Kleene Three-Valued Runtime Verifier",
-      "description": "Records read-only digests across TOOL_RAW, TOOL_VISIBLE, and MODEL_PHYSICAL boundaries and produces strict PASS / FAIL / UNKNOWN consistency verdicts.",
+      "title": "Kleene tool-call diagnostics",
+      "description": "Compare tool results with model input and locate the first observed mismatch, duplicate result or retry discrepancy.",
       "usage": [
+        {
+          "title": "Check setup and output",
+          "description": "Run python -m deerflow_extension_kleene doctor --config config.yaml in the host environment. Set trace_path and report_language. Restart the Gateway or use kleene deerflow --print for an embedded turn."
+        },
+        {
+          "title": "Check delegation",
+          "description": "observe_subagents defaults to true. Separate each child's status, internal observations and parent receipt. Use kleene doctor run.jsonl --require handoff to inspect coverage."
+        },
+        {
+          "title": "Check compaction",
+          "description": "Enable observe_compaction to compare selection, retained state and the unrendered summary. Enable require_summary_inputs to require independent text input evidence. Ambiguous joins remain UNKNOWN."
+        },
+        {
+          "title": "Compare two runs",
+          "description": "Run kleene diff before.jsonl after.jsonl. Changes in tool choice, outputs and usage are distinguished from confirmed execution errors."
+        },
+        {
+          "title": "Monitor repetition and usage",
+          "description": "Set live_alerts to true to enable repeat and retry warnings. Use the input_budget setting for an input token threshold. Alerts never interrupt work."
+        },
+        {
+          "title": "Check SDK sends and prepare a replay",
+          "description": "After attaching the request hook to your dedicated client, enable require_sdk for strict coverage. Run kleene export run.jsonl --preview and review retained structure before sharing."
+        },
+        {
+          "title": "Get a report at task stop",
+          "description": "Set report_language to auto to use the host time zone and language preferences, or choose en or zh. Look for a .report.txt file next to the trace or check the host log if trace_path is omitted. Leave out report_language to disable automatic reports."
+        },
         {
           "title": "Configure a trace path",
           "description": "Set trace_path in the plugin configuration. A directory receives one <uuid>.jsonl per observed execution. A .jsonl path is used if available, with unique sibling files for subsequent runs. Omit it for in-memory collection."
@@ -36,7 +92,7 @@
         },
         {
           "title": "Verify traces offline",
-          "description": "Run kleene verify <trace.jsonl> on each file separately. Proven violations return FAIL. Compaction or subagent activity makes the affected run UNKNOWN unless a violation is proven. Complete, consistent evidence returns PASS."
+          "description": "Run kleene diagnose ./kleene-traces to check a directory. Add --latest for the most recently modified file. PASS only covers observed tool handoffs. Tool choice, data accuracy, answer quality and task success require separate checks. FAIL indicates a proven violation and UNKNOWN a gap in evidence."
         }
       ]
     }

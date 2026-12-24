@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextvars import Context
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, override
@@ -22,13 +23,12 @@ from deerflow.agents.middlewares.dangling_tool_call_middleware import (
 )
 from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
-from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
 from deerflow.config.tool_output_config import ToolOutputConfig
-from deerflow.extensions.documentation import validate_documentation
 from deerflow.extensions.registry import ExtensionRegistry
 from deerflow.extensions.stack import compose_with_extensions, middleware_implements
 from deerflow_extension_api import (
+    API_VERSION,
     EXTENSION_TASK_STORE_KEY,
     AgentBuildContext,
     AgentScope,
@@ -162,10 +162,8 @@ class _LegacyFifoDanglingMiddleware(DanglingToolCallMiddleware):
                     )
         if patched == messages and not drop_count:
             return None
-        replay = False
-        for i, m in enumerate(patched):
-            replay = replay or i >= len(messages) or m is not messages[i]
-            patched[i] = sanitize_response_metadata(m, clear_chain_id=replay)
+        # This FIFO control has no provider chain metadata. The v2.2.0
+        # host has no response metadata cleanup helper.
         return patched
 
 
@@ -247,7 +245,12 @@ def _run_model(stack: list[object], req: _ModelReq) -> dict[str, Any]:
 
 def test_entrypoint_and_documentation_schema(tmp_path: Path) -> None:
     doc_path = Path(__file__).resolve().parents[1] / "deerflow_extension_kleene" / "deerflow-extension.json"
-    validate_documentation(json.loads(doc_path.read_text(encoding="utf-8")))
+    doc = json.loads(doc_path.read_text(encoding="utf-8"))
+    assert doc["schema_version"] == 1 and set(doc["locales"]) == {"en-US", "zh-CN"}
+    if find_spec("deerflow.extensions.documentation") is not None:
+        from deerflow.extensions.documentation import validate_documentation
+
+        validate_documentation(doc)
 
     registry = ExtensionRegistry()
     with registry.attributed_to("deerflow-extension-kleene"):
@@ -342,7 +345,7 @@ def test_parallel_pass_and_swapped_args_fail(tmp_path: Path) -> None:
     assert [f.code for f in rep.findings] == ["ARGS_RESULT_MISMATCH", "ARGS_RESULT_MISMATCH"]
 
 
-def test_reverted_9261_fails_and_current_main_passes() -> None:
+def test_reverted_9261_and_installed_host_pairing() -> None:
     turn1 = {"id": "call_0", "name": "read_file", "args": {"path": "/a.txt"}}
     turn2 = {"id": "call_0", "name": "read_file", "args": {"path": "/b.txt"}}
 
@@ -374,7 +377,12 @@ def test_reverted_9261_fails_and_current_main_passes() -> None:
         tm2_fix,
     ]
     _run_model(s_fix, _ModelReq(msgs_fix, {}))
-    assert c_fix.verify().verdict is Verdict.PASS
+    if API_VERSION == "0.2.9":
+        # v2.2.0 shipped before #9261. Keep the genuine FIFO fault visible.
+        assert c_fix.verify().verdict is Verdict.FAIL
+        assert "EXECUTED_CALL_REPLACED_WITH_PLACEHOLDER" in {f.code for f in c_fix.verify().findings}
+    else:
+        assert c_fix.verify().verdict is Verdict.PASS
 
 
 def test_real_budget_truncation_externalization_and_tamper(tmp_path: Path) -> None:
@@ -394,7 +402,10 @@ def test_real_budget_truncation_externalization_and_tamper(tmp_path: Path) -> No
     _run_model(
         s_trunc, _ModelReq([HumanMessage(content="run"), AIMessage(content="", tool_calls=[call_big]), tm_trunc], {})
     )
-    assert c_trunc.verify().verdict is Verdict.PASS
+    expected = Verdict.UNKNOWN if API_VERSION == "0.2.9" else Verdict.PASS
+    assert c_trunc.verify().verdict is expected
+    if expected == Verdict.UNKNOWN:
+        assert [f.code for f in c_trunc.verify().findings] == ["TRANSFORM_SOURCE_UNOBSERVED"]
     assert [t.kind for t in c_trunc.bundle.tool_visible[0].transforms] == ["truncated"]
 
     c_ext = DeerFlowKleeneCollector(run_id="df-ext")
@@ -413,7 +424,10 @@ def test_real_budget_truncation_externalization_and_tamper(tmp_path: Path) -> No
     _run_model(
         s_ext, _ModelReq([HumanMessage(content="run"), AIMessage(content="", tool_calls=[call_big]), tm_ext], state)
     )
-    assert c_ext.verify().verdict is Verdict.PASS
+    assert c_ext.verify().verdict is expected
+    if expected == Verdict.UNKNOWN:
+        # The first preview itself can exceed the historical request budget.
+        assert {f.code for f in c_ext.verify().findings} == {"TRANSFORM_SOURCE_UNOBSERVED"}
     assert [t.kind for t in c_ext.bundle.tool_visible[0].transforms] == ["externalized"]
 
     c_tamper = DeerFlowKleeneCollector(run_id="df-tamper")
@@ -444,9 +458,8 @@ def test_compaction_and_subagent_never_yield_misleading_pass(tmp_path: Path) -> 
         output_content_hash="b" * 64,
         compacted_message_count=1,
         kept_message_count=1,
-        run_id="df-comp",
     )
-    asyncio.run(observer.on_context_compacted(ExtensionData("app"), ExtensionData("task"), event))
+    asyncio.run(observer.on_context_compacted(ExtensionData("app"), ExtensionData("df-comp"), event))
     _run_model(s_comp, _ModelReq([HumanMessage(content="compacted summary")], {}))
     rep_comp = c_comp.verify()
     assert rep_comp.verdict is Verdict.UNKNOWN
